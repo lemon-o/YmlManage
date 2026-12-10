@@ -61,7 +61,11 @@ async def resolve_domains_via_doh(domains: List[str]) -> Dict[str, str]:
     if not unique_domains:
         return hosts
 
-    async with httpx.AsyncClient(timeout=4.0) as client:
+    async with httpx.AsyncClient(
+        timeout=3.5,
+        trust_env=False,
+        limits=httpx.Limits(max_connections=60, max_keepalive_connections=30)
+    ) as client:
         async def resolve_one(domain: str):
             # 优先使用阿里云 DoH (HTTP/2 over TLS 443)
             try:
@@ -113,6 +117,7 @@ class MihomoSession:
         self.temp_dir: Optional[str] = None
         self.ext_port: Optional[int] = None
         self.mixed_port: Optional[int] = None
+        self.worker_ports: List[int] = []
         self.proxy_keys: List[str] = []
         self.node_mapping: Dict[str, Dict[str, Any]] = {}
         self.last_active: float = time.time()
@@ -135,10 +140,11 @@ class MihomoSession:
         if self.temp_dir and os.path.exists(self.temp_dir):
             shutil.rmtree(self.temp_dir, ignore_errors=True)
             self.temp_dir = None
+        self.worker_ports.clear()
         self.proxy_keys.clear()
         self.node_mapping.clear()
 
-    async def start(self, nodes: List[Dict[str, Any]]) -> bool:
+    async def start(self, nodes: List[Dict[str, Any]], geo_workers: int = 0) -> bool:
         async with self._lock:
             self.stop()
             if not MIHOMO_PATH.exists():
@@ -192,6 +198,32 @@ class MihomoSession:
                 "proxies": test_proxies
             }
 
+            # 仅在需要探测真实落地国家时，才启用并发 HTTP Listener 工作池，普通延迟测速零开销
+            if geo_workers > 0:
+                worker_count = max(1, min(geo_workers, len(self.proxy_keys)))
+                self.worker_ports = [find_free_port() for _ in range(worker_count)]
+                worker_groups = []
+                worker_listeners = []
+                group_candidates = self.proxy_keys + ["DIRECT"]
+                for i, w_port in enumerate(self.worker_ports):
+                    grp_name = f"GEO_W_{i}"
+                    worker_groups.append({
+                        "name": grp_name,
+                        "type": "select",
+                        "proxies": group_candidates
+                    })
+                    worker_listeners.append({
+                        "name": f"GEO_L_{i}",
+                        "type": "http",
+                        "port": w_port,
+                        "listen": "127.0.0.1",
+                        "proxy": grp_name
+                    })
+                config["mode"] = "rule"
+                config["proxy-groups"] = worker_groups
+                config["listeners"] = worker_listeners
+                config["rules"] = ["MATCH,DIRECT"]
+
             config_path = os.path.join(self.temp_dir, "config.yaml")
             yaml = ruamel.yaml.YAML()
             with open(config_path, "w", encoding="utf-8") as f:
@@ -203,19 +235,19 @@ class MihomoSession:
                 stderr=subprocess.DEVNULL
             )
 
-            # 等待核心就绪 (通常只需要 150-250ms)
+            # 等待核心就绪 (trust_env=False 免疫本机系统代理劫持 127.0.0.1)
             ready = False
             api_base = f"http://127.0.0.1:{self.ext_port}"
-            for _ in range(35):
-                await asyncio.sleep(0.08)
-                try:
-                    async with httpx.AsyncClient(timeout=0.3) as client:
+            async with httpx.AsyncClient(timeout=0.35, trust_env=False) as client:
+                for _ in range(35):
+                    await asyncio.sleep(0.08)
+                    try:
                         r = await client.get(f"{api_base}/version")
                         if r.status_code == 200:
                             ready = True
                             break
-                except Exception:
-                    pass
+                    except Exception:
+                        pass
 
             if not ready:
                 self.stop()
@@ -247,14 +279,19 @@ class MihomoSession:
         completed_count = 0
         alive_count = 0
 
-        async def check_delay(key: str):
-            nonlocal completed_count, alive_count
-            res_node = None
-            async with sem:
-                orig_node = self.node_mapping.get(key)
-                if orig_node:
-                    try:
-                        async with httpx.AsyncClient(timeout=timeout + 1.2) as client:
+        # 复用单个 AsyncClient 且强制 trust_env=False，杜绝 Windows 系统代理劫持与重复创建开销
+        async with httpx.AsyncClient(
+            timeout=timeout + 1.2,
+            trust_env=False,
+            limits=httpx.Limits(max_connections=max(64, concurrency * 2), max_keepalive_connections=concurrency)
+        ) as client:
+            async def check_delay(key: str):
+                nonlocal completed_count, alive_count
+                res_node = None
+                async with sem:
+                    orig_node = self.node_mapping.get(key)
+                    if orig_node:
+                        try:
                             res = await client.get(
                                 f"{api_base}/proxies/{key}/delay",
                                 params={"url": test_url, "timeout": timeout_ms}
@@ -266,32 +303,269 @@ class MihomoSession:
                                     orig_node["delay"] = d
                                     orig_node["proxy_key"] = key
                                     res_node = orig_node
+                        except Exception:
+                            pass
+                        if not res_node:
+                            orig_node["delay"] = -1
+                            orig_node["proxy_key"] = key
+                            if not filter_dead:
+                                res_node = orig_node
+
+                completed_count += 1
+                if res_node is not None and res_node.get("delay", -1) > 0:
+                    alive_count += 1
+
+                if on_progress:
+                    try:
+                        await on_progress(completed_count, total_proxies, alive_count)
                     except Exception:
                         pass
-                    if not res_node:
-                        orig_node["delay"] = -1
-                        orig_node["proxy_key"] = key
-                        if not filter_dead:
-                            res_node = orig_node
 
-            completed_count += 1
-            if res_node is not None and res_node.get("delay", -1) > 0:
-                alive_count += 1
+                return res_node
 
-            if on_progress:
-                try:
-                    await on_progress(completed_count, total_proxies, alive_count)
-                except Exception:
-                    pass
+            tasks = [check_delay(k) for k in self.proxy_keys]
+            results = await asyncio.gather(*tasks)
 
-            return res_node
-
-        tasks = [check_delay(k) for k in self.proxy_keys]
-        results = await asyncio.gather(*tasks)
         alive = [r for r in results if r is not None]
         # 存活节点按延迟升序排列，超时节点(-1)排在最后
         alive.sort(key=lambda x: (1 if x.get("delay", -1) <= 0 else 0, x.get("delay", 99999)))
         return alive
+
+    async def detect_real_countries(
+        self,
+        keys: List[str],
+        timeout: float = 2.5,
+        on_progress: Optional[Any] = None
+    ) -> Dict[str, Tuple[str, str]]:
+        """
+        多源并发实测节点真实出口 IP 与落地国家代码（参考 ipkk.com 出口 IP + 集中 GeoIP 原理）：
+        - 普通节点：优先 Cloudflare Trace (零限流、极速)，失败后自动回退 ip-api.com 与 AWS checkip
+        - Cloudflare Workers / WS 节点：自动跳过会拦截回连的 Cloudflare 域名，直连 ip-api.com / AWS checkip / ipinfo.io
+        - 仅拿到出口 IP 的节点：统一汇总后通过一次 ip-api.com/batch 集中反查国家，避免限流并实现高命中率
+        """
+        import json as _json
+
+        if not self.is_alive() or not keys or not self.worker_ports:
+            return {}
+
+        self.last_active = time.time()
+        api_base = f"http://127.0.0.1:{self.ext_port}"
+        total = len(keys)
+        completed = 0
+        detected: Dict[str, Tuple[str, str]] = {}
+        pending_ip_lookup: List[Tuple[str, str]] = []  # [(key, exit_ip), ...]
+
+        worker_queue: asyncio.Queue = asyncio.Queue()
+        for i in range(len(self.worker_ports)):
+            worker_queue.put_nowait(i)
+
+        def is_likely_cf_node(node: Optional[Dict[str, Any]]) -> bool:
+            if not isinstance(node, dict):
+                return False
+            net = str(node.get("network") or "").strip().lower()
+            name = str(node.get("name") or "").strip().lower()
+            src = str(node.get("sub_source") or "").strip().lower()
+            if "cloudflare" in src or "cf" in name or net == "ws":
+                return True
+            return False
+
+        async def raw_http_get(port: int, host: str, path: str, stop_marker: Optional[bytes] = None, req_timeout: float = 2.2) -> str:
+            payload = (
+                f"GET http://{host}{path} HTTP/1.1\r\n"
+                f"Host: {host}\r\n"
+                f"User-Agent: curl/8.0\r\n"
+                f"Accept: */*\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode("utf-8")
+            writer = None
+            try:
+                async def _do():
+                    nonlocal writer
+                    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+                    writer.write(payload)
+                    await writer.drain()
+                    chunks = []
+                    total_bytes = 0
+                    while total_bytes < 8192:
+                        chunk = await reader.read(2048)
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+                        total_bytes += len(chunk)
+                        if stop_marker and stop_marker in b"".join(chunks):
+                            break
+                    return b"".join(chunks).decode("utf-8", errors="ignore")
+
+                raw_text = await asyncio.wait_for(_do(), timeout=req_timeout)
+                return raw_text.split("\r\n\r\n", 1)[-1].strip() if "\r\n\r\n" in raw_text else ""
+            except Exception:
+                return ""
+            finally:
+                if writer is not None:
+                    try:
+                        writer.close()
+                    except Exception:
+                        pass
+
+        async def try_cf_trace(port: int, t: float) -> Tuple[str, str]:
+            body = await raw_http_get(port, "cp.cloudflare.com", "/cdn-cgi/trace", b"\nloc=", t)
+            if not body:
+                return "", ""
+            loc_code, exit_ip = "", ""
+            for line in body.splitlines():
+                if line.startswith("loc="):
+                    val = line[4:].strip().upper()
+                    if len(val) == 2 and val.isalpha() and val not in ("XX", "T1"):
+                        loc_code = val
+                elif line.startswith("ip="):
+                    exit_ip = line[3:].strip()
+            return loc_code, exit_ip
+
+        async def try_ip_api(port: int, t: float) -> Tuple[str, str]:
+            body = await raw_http_get(port, "ip-api.com", "/json/?fields=status,countryCode,query", None, t)
+            if not body or "{" not in body:
+                return "", ""
+            try:
+                # 兼容 chunked 编码，提取 JSON 对象部分
+                start = body.find("{")
+                end = body.rfind("}")
+                if start == -1 or end == -1 or end <= start:
+                    return "", ""
+                j = _json.loads(body[start:end + 1])
+                if j.get("status") == "success":
+                    cc = str(j.get("countryCode") or "").strip().upper()
+                    ip = str(j.get("query") or "").strip()
+                    if len(cc) == 2 and cc.isalpha():
+                        return cc, ip
+            except Exception:
+                pass
+            return "", ""
+
+        async def try_aws_checkip(port: int, t: float) -> Tuple[str, str]:
+            body = await raw_http_get(port, "checkip.amazonaws.com", "/", None, t)
+            if not body:
+                return "", ""
+            for line in body.splitlines():
+                cand = line.strip()
+                if is_ip_address(cand) or (":" in cand and len(cand) <= 45):
+                    return "", cand
+            return "", ""
+
+        async def try_ipinfo(port: int, t: float) -> Tuple[str, str]:
+            body = await raw_http_get(port, "ipinfo.io", "/json", None, t)
+            if not body or "{" not in body:
+                return "", ""
+            try:
+                start = body.find("{")
+                end = body.rfind("}")
+                if start == -1 or end == -1 or end <= start:
+                    return "", ""
+                j = _json.loads(body[start:end + 1])
+                cc = str(j.get("country") or "").strip().upper()
+                ip = str(j.get("ip") or "").strip()
+                if len(cc) == 2 and cc.isalpha():
+                    return cc, ip
+            except Exception:
+                pass
+            return "", ""
+
+        async with httpx.AsyncClient(
+            timeout=1.5,
+            trust_env=False,
+            limits=httpx.Limits(max_connections=64, max_keepalive_connections=32)
+        ) as ctrl_client:
+            async def probe_one(key: str):
+                nonlocal completed
+                worker_idx = await worker_queue.get()
+                w_port = self.worker_ports[worker_idx]
+                grp_name = f"GEO_W_{worker_idx}"
+                loc_code = ""
+                exit_ip = ""
+                orig_node = self.node_mapping.get(key)
+                cf_mode = is_likely_cf_node(orig_node)
+
+                try:
+                    r_sw = await ctrl_client.put(
+                        f"{api_base}/proxies/{grp_name}",
+                        json={"name": key}
+                    )
+                    if r_sw.status_code in (200, 204):
+                        t_main = max(2.5, min(timeout, 4.5))
+                        t_fb = max(2.0, min(timeout, 3.5))
+                        if cf_mode:
+                            # Cloudflare Workers / WS 节点无法回连 cp.cloudflare.com，直连非 CF 多源
+                            loc_code, exit_ip = await try_ip_api(w_port, t_main)
+                            if not loc_code:
+                                _, ip2 = await try_aws_checkip(w_port, t_fb)
+                                if ip2:
+                                    exit_ip = ip2
+                            if not loc_code and not exit_ip:
+                                loc_code, exit_ip = await try_ipinfo(w_port, t_fb)
+                        else:
+                            # 普通节点优先走零限流的 Cloudflare Trace，失败自动回退非 CF 源
+                            loc_code, exit_ip = await try_cf_trace(w_port, t_main)
+                            if not loc_code:
+                                loc_code, ip2 = await try_ip_api(w_port, t_fb)
+                                if ip2:
+                                    exit_ip = ip2
+                            if not loc_code and not exit_ip:
+                                _, ip3 = await try_aws_checkip(w_port, t_fb)
+                                if ip3:
+                                    exit_ip = ip3
+                except Exception:
+                    pass
+                finally:
+                    worker_queue.put_nowait(worker_idx)
+
+                if orig_node is not None:
+                    if loc_code:
+                        orig_node["real_country_code"] = loc_code
+                        if exit_ip:
+                            orig_node["real_ip"] = exit_ip
+                        detected[key] = (loc_code, exit_ip)
+                    elif exit_ip:
+                        orig_node["real_ip"] = exit_ip
+                        pending_ip_lookup.append((key, exit_ip))
+
+                completed += 1
+                if on_progress:
+                    try:
+                        await on_progress(completed, total)
+                    except Exception:
+                        pass
+
+            await asyncio.gather(*(probe_one(k) for k in keys))
+
+        # 对仅拿到出口 IP（如来自 AWS checkip）的节点，集中一次性批量反查国家代码
+        if pending_ip_lookup:
+            unique_ips = list(dict.fromkeys(ip for _, ip in pending_ip_lookup))[:100]
+            ip_to_cc: Dict[str, str] = {}
+            try:
+                async with httpx.AsyncClient(timeout=4.0, trust_env=False) as batch_client:
+                    resp = await batch_client.post(
+                        "http://ip-api.com/batch",
+                        json=[{"query": ip, "fields": "status,countryCode,query"} for ip in unique_ips]
+                    )
+                    if resp.status_code == 200:
+                        for item in resp.json():
+                            if item.get("status") == "success":
+                                cc = str(item.get("countryCode") or "").strip().upper()
+                                qip = str(item.get("query") or "").strip()
+                                if len(cc) == 2 and cc.isalpha() and qip:
+                                    ip_to_cc[qip] = cc
+            except Exception:
+                pass
+
+            for key, exit_ip in pending_ip_lookup:
+                cc = ip_to_cc.get(exit_ip, "")
+                if cc:
+                    orig_node = self.node_mapping.get(key)
+                    if orig_node is not None:
+                        orig_node["real_country_code"] = cc
+                        orig_node["real_ip"] = exit_ip
+                    detected[key] = (cc, exit_ip)
+
+        return detected
 
 
 # 全局内核测试会话单例
@@ -304,7 +578,9 @@ async def test_and_filter_nodes(
     concurrency: int = 25,
     timeout: float = 3.5,
     filter_dead: bool = True,
-    on_progress: Optional[Any] = None
+    on_progress: Optional[Any] = None,
+    detect_country: bool = False,
+    on_geo_progress: Optional[Any] = None
 ) -> List[Dict[str, Any]]:
     """
     使用内置 Mihomo 官方内核执行真实延迟测试（Unified Delay 统一真实 RTT 延迟算法）。
@@ -315,7 +591,7 @@ async def test_and_filter_nodes(
         return []
 
     if MIHOMO_PATH.exists():
-        started = await session_manager.start(nodes)
+        started = await session_manager.start(nodes, geo_workers=20 if detect_country else 0)
         if started:
             try:
                 alive = await session_manager.test_delays(
@@ -325,6 +601,18 @@ async def test_and_filter_nodes(
                     filter_dead=filter_dead,
                     on_progress=on_progress
                 )
+                if detect_country:
+                    alive_keys = [
+                        n.get("proxy_key")
+                        for n in alive
+                        if n.get("delay", -1) > 0 and n.get("proxy_key")
+                    ]
+                    if alive_keys:
+                        await session_manager.detect_real_countries(
+                            alive_keys,
+                            timeout=2.5,
+                            on_progress=on_geo_progress
+                        )
                 return alive
             finally:
                 session_manager.stop()
@@ -336,6 +624,35 @@ async def test_and_filter_nodes(
             n["delay"] = -1
             alive.append(n)
     return alive
+
+
+async def probe_nodes_real_countries(
+    nodes: List[Dict[str, Any]],
+    timeout: float = 2.5,
+    geo_workers: int = 20,
+    on_progress: Optional[Any] = None
+) -> List[Dict[str, Any]]:
+    """
+    独立按需探测节点真实落地国家与出口 IP（不阻塞订阅提取流程）。
+    """
+    if not nodes or not MIHOMO_PATH.exists():
+        return nodes
+
+    probe_session = MihomoSession()
+    started = await probe_session.start(nodes, geo_workers=geo_workers)
+    if not started:
+        return nodes
+
+    try:
+        await probe_session.detect_real_countries(
+            list(probe_session.proxy_keys),
+            timeout=timeout,
+            on_progress=on_progress
+        )
+    finally:
+        probe_session.stop()
+
+    return nodes
 
 
 # 兼容别名

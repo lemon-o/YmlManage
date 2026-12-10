@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field
 from ..config import DEFAULT_TEST_URL
 from ..yaml_manager import YamlManager
 from ..sub_fetcher import SubscriptionFetcher
-from ..node_tester import test_and_filter_nodes_session, is_ad_or_fake_node
+from ..node_tester import test_and_filter_nodes_session, probe_nodes_real_countries, is_ad_or_fake_node
 
 router = APIRouter(prefix="/api/nodes", tags=["Nodes"])
 
@@ -245,6 +245,8 @@ async def fetch_nodes_stream(req: FetchNodesRequest):
                         "filter_reason": filter_reason,
                         "is_existing": is_existing,
                         "identity": node_ident,
+                        "real_country_code": str(node.get("real_country_code") or ""),
+                        "real_ip": str(node.get("real_ip") or ""),
                         "sub_source": node_sub,
                         "raw": node
                     })
@@ -387,6 +389,8 @@ async def fetch_nodes_from_subscription(req: FetchNodesRequest):
             "filter_reason": filter_reason,
             "is_existing": is_existing,
             "identity": node_ident,
+            "real_country_code": str(node.get("real_country_code") or ""),
+            "real_ip": str(node.get("real_ip") or ""),
             "sub_source": node_sub,
             "raw": node
         })
@@ -411,10 +415,13 @@ def import_selected_nodes(req: ImportNodesRequest):
     if not req.nodes:
         raise HTTPException(status_code=400, detail="未勾选任何要导入的节点")
 
+    transient_keys = ("real_country_code", "real_ip", "is_filtered", "filter_reason", "delay", "proxy_key")
     nodes_payload = []
     for item in req.nodes:
         if "raw" in item and isinstance(item["raw"], dict):
             raw_node = dict(item["raw"])
+            for tk in transient_keys:
+                raw_node.pop(tk, None)
             clean_name = YamlManager.strip_subscription_user_info(raw_node.get("name", item.get("name", "")))
             if clean_name:
                 raw_node["name"] = clean_name
@@ -423,6 +430,8 @@ def import_selected_nodes(req: ImportNodesRequest):
             nodes_payload.append(raw_node)
         elif isinstance(item, dict) and "name" in item:
             item_copy = dict(item)
+            for tk in transient_keys:
+                item_copy.pop(tk, None)
             item_copy["name"] = YamlManager.strip_subscription_user_info(item_copy["name"])
             nodes_payload.append(item_copy)
 
@@ -536,3 +545,54 @@ async def batch_lookup_ips(req: IpLookupRequest):
 
     return {"data": results}
 
+
+class ProbeCountriesRequest(BaseModel):
+    nodes: List[Dict[str, Any]] = Field(..., description="待探测真实落地国家的节点列表 (含 id 与 raw)")
+    timeout: Optional[float] = Field(default=2.5, description="单节点探测硬超时秒数")
+
+
+@router.post("/probe-countries")
+async def probe_nodes_countries_endpoint(req: ProbeCountriesRequest):
+    """
+    按需通过 Mihomo 独立并发工作池实测节点真实出口 IP 与落地国家代码，不阻塞订阅提取。
+    """
+    if not req.nodes:
+        return {"results": {}, "probed_count": 0}
+
+    probe_items = []
+    id_by_idx = {}
+    for idx, item in enumerate(req.nodes):
+        if not isinstance(item, dict):
+            continue
+        node_id = str(item.get("id") or f"node_{idx}")
+        raw = item.get("raw") if isinstance(item.get("raw"), dict) else item
+        raw_copy = dict(raw)
+        raw_copy["_probe_id"] = node_id
+        probe_items.append(raw_copy)
+        id_by_idx[idx] = node_id
+
+    if not probe_items:
+        return {"results": {}, "probed_count": 0}
+
+    await probe_nodes_real_countries(
+        probe_items,
+        timeout=req.timeout or 2.5,
+        geo_workers=20
+    )
+
+    results = {}
+    for p in probe_items:
+        pid = p.get("_probe_id")
+        cc = str(p.get("real_country_code") or "").strip().upper()
+        ip = str(p.get("real_ip") or "").strip()
+        if pid and cc:
+            results[pid] = {
+                "real_country_code": cc,
+                "real_ip": ip
+            }
+
+    return {
+        "results": results,
+        "probed_count": len(results),
+        "total": len(probe_items)
+    }

@@ -398,6 +398,50 @@
         </div>
 
         <div class="panel-inner-body">
+          <!-- 国家/地区筛选页签 + 按需实测真实落地按钮 -->
+          <div v-if="basePoolNodes.length > 0" class="country-filter-tabs-bar">
+            <button
+              v-for="tab in availableCountryTabs"
+              :key="tab.code"
+              type="button"
+              class="country-pill-tab"
+              :class="{
+                active: activeCountryFilter === tab.code,
+                'mismatch-tab': tab.isMismatchTab
+              }"
+              :title="tab.isMismatchTab ? '筛选节点名称标注国家与实测落地出口国家不一致的节点' : `${tab.label} (${tab.count})`"
+              @click="activeCountryFilter = tab.code"
+            >
+              <span v-if="tab.svg" class="country-tab-flag" v-html="tab.svg"></span>
+              <span v-else-if="tab.flag" class="country-tab-emoji">{{ tab.flag }}</span>
+              <span class="country-tab-label">{{ tab.label }}</span>
+              <span class="country-tab-badge">{{ tab.count }}</span>
+            </button>
+
+            <button
+              v-if="activeCountryFilter === 'MISMATCH'"
+              type="button"
+              class="country-pill-tab country-fix-btn"
+              title="将当前「名实不符」页签下所有节点的名称与国旗修正为实测落地国家，并在末尾追加 -T 防止重名，自动归类到对应国家页签"
+              @click="handleFixMismatchNodes"
+            >
+              <el-icon :size="13"><Edit /></el-icon>
+              <span>修正并归类 ({{ filteredNodes.length }})</span>
+            </button>
+            <button
+              v-else
+              type="button"
+              class="country-pill-tab country-probe-btn"
+              :disabled="probingRealCountries"
+              :title="selectedNodeIds.length > 0 ? `经由 Mihomo 实测已勾选的 ${selectedNodeIds.length} 个节点的真实出口落地国家` : '经由 Mihomo 实测当前列表有效节点的真实出口落地国家（不阻塞提取，按需执行）'"
+              @click="handleProbeRealCountries"
+            >
+              <el-icon v-if="probingRealCountries" class="is-loading" :size="13"><Loading /></el-icon>
+              <el-icon v-else :size="13"><Location /></el-icon>
+              <span>{{ probingRealCountries ? '实测落地中...' : (selectedNodeIds.length > 0 ? `实测已选落地 (${selectedNodeIds.length})` : '实测真实落地') }}</span>
+            </button>
+          </div>
+
           <!-- 3X-UI 高质感节点卡片网格 -->
           <div class="xui-nodes-grid">
             <div
@@ -451,11 +495,26 @@
                 </div>
               </div>
 
-              <!-- 底部：协议类型 + [延迟标记] -->
+              <!-- 底部：协议类型 + [实测不符提示] + [延迟标记] -->
               <div class="node-card-bottom-line">
                 <span class="node-proto-label" :title="node.proto_display || node.type">{{ node.proto_display || node.type }}</span>
 
                 <div class="node-metrics-tags">
+                  <!-- 当节点名称标注国家与 Mihomo 实测落地国家不一致时，给出明确提醒 -->
+                  <span
+                    v-if="getNodeLocation(node, ipLocationMap).mismatch"
+                    class="node-mismatch-pill"
+                    :title="getNodeLocation(node, ipLocationMap).fullText"
+                  >
+                    实测: {{ getNodeLocation(node, ipLocationMap).text }}
+                  </span>
+                  <span
+                    v-else-if="node.probe_failed"
+                    class="node-probe-failed-pill"
+                    title="该节点在实测落地国家时超时或未响应，当前仍按节点名称归类"
+                  >
+                    未测出
+                  </span>
                   <!-- URL Test 真实延迟标记 (NekoBox 同款) -->
                   <span
                     class="node-delay-pill"
@@ -2240,7 +2299,7 @@ import {
   FullScreen, Aim
 } from '@element-plus/icons-vue'
 import * as api from './api'
-import { getNodeLocation, formatNodeNameWithFlag, getNodeIdentityKey, stripSubscriptionUserInfo } from './utils/location'
+import { getNodeLocation, formatNodeNameWithFlag, getNodeIdentityKey, stripSubscriptionUserInfo, correctNodeNameToRealCountry } from './utils/location'
 import YamlCodeEditor from './components/YamlCodeEditor.vue'
 
 // 访问认证与安全模式状态 (针对 Docker 容器网页密码保护)
@@ -4199,6 +4258,7 @@ const handleFetchNodes = async () => {
       loadSavedGroupSelection()
       hasFetched.value = true
       activeNodePoolFilter.value = 'available'
+      activeCountryFilter.value = 'ALL'
       selectedNodeIds.value = []
 
       if (fetchedNodes.value.length === 0) {
@@ -4245,16 +4305,93 @@ const sortNodesList = (list, mode) => {
 
 // 左侧卡片筛选模式：'available' 默认显示所有可用节点 | 'all' 显示所有原始节点(包含已过滤/失效节点)
 const activeNodePoolFilter = ref('available')
+// 国家/地区筛选页签：'ALL' 全部 | 国家代码 (如 'TW', 'SG', 'JP', 'US', 'UN') | 'MISMATCH' 名实不符
+const activeCountryFilter = ref('ALL')
 
 const aliveNodesCount = computed(() => {
   return fetchedNodes.value.filter(n => !n.is_filtered && n.delay > 0).length
 })
 
-const filteredNodes = computed(() => {
-  let list = fetchedNodes.value
-  // 根据左侧卡片筛选：仅有效可用 vs 全部原始节点
+const basePoolNodes = computed(() => {
   if (activeNodePoolFilter.value === 'available') {
-    list = list.filter(n => !n.is_filtered && n.delay > 0)
+    return fetchedNodes.value.filter(n => !n.is_filtered && n.delay > 0)
+  }
+  return fetchedNodes.value
+})
+
+const availableCountryTabs = computed(() => {
+  const list = basePoolNodes.value
+  const tabs = [
+    {
+      code: 'ALL',
+      label: '全部',
+      count: list.length,
+      svg: '',
+      flag: '',
+      isMismatchTab: false
+    }
+  ]
+
+  const map = new Map()
+  let mismatchCount = 0
+
+  for (const n of list) {
+    const loc = getNodeLocation(n, ipLocationMap.value)
+    const code = loc.code || 'UN'
+    if (loc.mismatch) {
+      mismatchCount++
+    }
+    if (!map.has(code)) {
+      // 去掉城市后缀，保证同一国家聚合到同一个页签（如 "美国 · 洛杉矶" -> "美国"）
+      const cleanLabel = (loc.text || '未知区域').split('·')[0].trim()
+      map.set(code, {
+        code,
+        label: cleanLabel,
+        count: 0,
+        svg: code === 'UN' ? '' : (loc.svg || ''),
+        flag: loc.flag || '🌐',
+        isMismatchTab: false
+      })
+    }
+    map.get(code).count++
+  }
+
+  const countryEntries = Array.from(map.values()).sort((a, b) => {
+    if (a.code === 'UN' && b.code !== 'UN') return 1
+    if (b.code === 'UN' && a.code !== 'UN') return -1
+    return b.count - a.count
+  })
+
+  tabs.push(...countryEntries)
+
+  if (mismatchCount > 0) {
+    tabs.push({
+      code: 'MISMATCH',
+      label: '名实不符',
+      count: mismatchCount,
+      svg: '',
+      flag: '⚠️',
+      isMismatchTab: true
+    })
+  }
+
+  return tabs
+})
+
+watch(availableCountryTabs, (tabs) => {
+  if (!tabs.some(t => t.code === activeCountryFilter.value)) {
+    activeCountryFilter.value = 'ALL'
+  }
+})
+
+const filteredNodes = computed(() => {
+  let list = basePoolNodes.value
+
+  // 根据国家/地区页签筛选
+  if (activeCountryFilter.value === 'MISMATCH') {
+    list = list.filter(n => getNodeLocation(n, ipLocationMap.value).mismatch)
+  } else if (activeCountryFilter.value && activeCountryFilter.value !== 'ALL') {
+    list = list.filter(n => (getNodeLocation(n, ipLocationMap.value).code || 'UN') === activeCountryFilter.value)
   }
 
   const kw = searchKeyword.value.trim().toLowerCase()
@@ -4266,12 +4403,97 @@ const filteredNodes = computed(() => {
         n.type.toLowerCase().includes(kw) ||
         (n.server && n.server.toLowerCase().includes(kw)) ||
         (loc.text && loc.text.toLowerCase().includes(kw)) ||
-        (loc.flag && loc.flag.includes(kw))
+        (loc.flag && loc.flag.includes(kw)) ||
+        (n.real_ip && n.real_ip.toLowerCase().includes(kw))
       )
     })
   }
   return sortNodesList(list, sortMode.value)
 })
+
+const probingRealCountries = ref(false)
+
+const handleProbeRealCountries = async () => {
+  if (probingRealCountries.value) return
+  let targets = []
+  if (selectedNodeIds.value.length > 0) {
+    const idSet = new Set(selectedNodeIds.value)
+    targets = fetchedNodes.value.filter(n => idSet.has(n.id) && !n.is_filtered)
+  } else {
+    targets = filteredNodes.value.filter(n => !n.is_filtered && n.delay > 0)
+  }
+  if (targets.length === 0) {
+    ElMessage.warning('当前没有可探测的有效节点')
+    return
+  }
+
+  probingRealCountries.value = true
+  try {
+    const targetIds = new Set(targets.map(n => n.id))
+    const payload = targets.map(n => ({ id: n.id, raw: n.raw || n }))
+    const res = await api.probeNodeCountries(payload, 4.5)
+    const map = res.data?.results || {}
+    let updated = 0
+    let mismatchNum = 0
+
+    fetchedNodes.value.forEach(n => {
+      if (!targetIds.has(n.id)) return
+      const info = map[n.id]
+      if (info && info.real_country_code) {
+        n.real_country_code = info.real_country_code
+        n.real_ip = info.real_ip || ''
+        n.probe_failed = false
+        if (n.raw) {
+          n.raw.real_country_code = info.real_country_code
+          n.raw.real_ip = info.real_ip || ''
+        }
+        updated++
+        const loc = getNodeLocation(n, ipLocationMap.value)
+        if (loc.mismatch) mismatchNum++
+      } else if (!n.real_country_code) {
+        n.probe_failed = true
+      }
+    })
+
+    if (updated > 0) {
+      const extra = mismatchNum > 0 ? `，发现 ${mismatchNum} 个名实不符节点` : ''
+      ElMessage.success(`实测完成：已确认 ${updated}/${targets.length} 个节点的真实落地国家${extra}`)
+    } else {
+      ElMessage.info(`探测完成，目标节点暂未返回落地国家信息（可能屏蔽了探测地址或节点超时）`)
+    }
+  } catch (err) {
+    ElMessage.error('实测落地国家失败: ' + (err.response?.data?.detail || err.message))
+  } finally {
+    probingRealCountries.value = false
+  }
+}
+
+const handleFixMismatchNodes = () => {
+  const targets = basePoolNodes.value.filter(n => getNodeLocation(n, ipLocationMap.value).mismatch)
+  if (targets.length === 0) {
+    ElMessage.info('当前没有需要修正的名实不符节点')
+    return
+  }
+
+  let fixedCount = 0
+  targets.forEach(n => {
+    const loc = getNodeLocation(n, ipLocationMap.value)
+    if (!loc.mismatch) return
+    const corrected = correctNodeNameToRealCountry(n.name, loc)
+    if (corrected && corrected !== n.name) {
+      n.name = corrected
+      if (n.raw) {
+        n.raw.name = corrected
+      }
+      fixedCount++
+    }
+  })
+
+  if (fixedCount > 0) {
+    activeCountryFilter.value = 'ALL'
+    ElMessage.success(`已修正并归类 ${fixedCount} 个节点（名称已同步为实测落地国家并追加 -T）`)
+  }
+}
 
 const isNodeSelected = (id) => selectedNodeIds.value.includes(id)
 
@@ -8110,6 +8332,163 @@ const handleDeleteSource = async (id) => {
 .editor-tab-content-pane {
   display: flex;
   flex-direction: column;
+}
+
+/* 提取节点卡片池：国家/地区筛选页签 */
+.country-filter-tabs-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 14px;
+  padding: 2px 0;
+}
+
+.country-pill-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 6px;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  border: 1px solid #2a3447;
+  background: #171c26;
+  color: #94a3b8;
+  transition: all 0.18s ease;
+  user-select: none;
+}
+
+.country-pill-tab:hover {
+  background: #1f2736;
+  color: #f1f5f9;
+  border-color: #3e4d69;
+}
+
+.country-pill-tab.active {
+  background: #2159d3;
+  color: #ffffff;
+  border-color: #2159d3;
+  font-weight: 600;
+  box-shadow: 0 2px 8px rgba(33, 89, 211, 0.35);
+}
+
+.country-pill-tab.mismatch-tab {
+  border-color: rgba(210, 153, 34, 0.4);
+  color: #eab308;
+  background: rgba(210, 153, 34, 0.08);
+}
+
+.country-pill-tab.mismatch-tab:hover {
+  background: rgba(210, 153, 34, 0.16);
+  border-color: rgba(234, 179, 8, 0.6);
+  color: #fde047;
+}
+
+.country-pill-tab.mismatch-tab.active {
+  background: #b45309;
+  border-color: #d97706;
+  color: #ffffff;
+  box-shadow: 0 2px 8px rgba(217, 119, 6, 0.35);
+}
+
+.country-tab-flag {
+  display: inline-flex;
+  align-items: center;
+  width: 16px;
+  height: 12px;
+  border-radius: 2px;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.country-tab-flag svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.country-tab-emoji {
+  font-size: 12px;
+  line-height: 1;
+}
+
+.country-tab-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 17px;
+  min-width: 17px;
+  padding: 0 5px;
+  border-radius: 9px;
+  font-size: 11px;
+  font-weight: 600;
+  background: rgba(255, 255, 255, 0.08);
+  color: #94a3b8;
+}
+
+.country-pill-tab.active .country-tab-badge {
+  background: rgba(255, 255, 255, 0.22);
+  color: #ffffff;
+}
+
+.node-mismatch-pill {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(210, 153, 34, 0.16);
+  color: #eab308;
+  border: 1px solid rgba(210, 153, 34, 0.38);
+  margin-right: 6px;
+  white-space: nowrap;
+}
+
+.node-probe-failed-pill {
+  font-size: 10px;
+  font-weight: 500;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(148, 163, 184, 0.12);
+  color: #94a3b8;
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  margin-right: 6px;
+  white-space: nowrap;
+}
+
+.country-probe-btn {
+  margin-left: auto;
+  border-color: rgba(56, 189, 248, 0.38) !important;
+  color: #38bdf8 !important;
+  background: rgba(56, 189, 248, 0.08) !important;
+}
+
+.country-probe-btn:hover:not(:disabled) {
+  background: rgba(56, 189, 248, 0.18) !important;
+  border-color: rgba(56, 189, 248, 0.65) !important;
+  color: #7dd3fc !important;
+}
+
+.country-probe-btn:disabled {
+  opacity: 0.65;
+  cursor: wait;
+}
+
+.country-fix-btn {
+  margin-left: auto;
+  border-color: rgba(234, 179, 8, 0.55) !important;
+  color: #fde047 !important;
+  background: rgba(217, 119, 6, 0.22) !important;
+  font-weight: 600 !important;
+}
+
+.country-fix-btn:hover {
+  background: rgba(217, 119, 6, 0.36) !important;
+  border-color: #facc15 !important;
+  color: #ffffff !important;
+  box-shadow: 0 2px 10px rgba(217, 119, 6, 0.35);
 }
 
 .editor-source-tabs-bar {

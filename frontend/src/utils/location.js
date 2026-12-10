@@ -305,13 +305,100 @@ export function isCloudflare(name = '', server = '') {
 }
 
 /**
- * 获取节点的归属国家/区域信息（同步+带异步缓存）
- * @param {Object} node 节点对象 (包含 name, server 等)
+ * 根据 2 位 ISO 国家代码生成对应的国旗 Emoji（如 "PL" -> "🇵🇱"）
+ */
+function codeToFlagEmoji(code) {
+  const cc = String(code || '').trim().toUpperCase()
+  if (!/^[A-Z]{2}$/.test(cc)) return '🌐'
+  const A = 0x1F1E6
+  return String.fromCodePoint(A + cc.charCodeAt(0) - 65, A + cc.charCodeAt(1) - 65)
+}
+
+// 扩展 ISO 国家代码中文名称表（补充常见小众落地国家）
+const EXTRA_ISO_COUNTRY_NAMES = {
+  PL: '波兰', UA: '乌克兰', CZ: '捷克', AT: '奥地利', BE: '比利时',
+  DK: '丹麦', GR: '希腊', IL: '以色列', NZ: '新西兰', CL: '智利',
+  CO: '哥伦比亚', PE: '秘鲁', KZ: '哈萨克斯坦', LU: '卢森堡', RO: '罗马尼亚',
+  BG: '保加利亚', HU: '匈牙利', SK: '斯洛伐克', LT: '立陶宛', LV: '拉脱维亚',
+  EE: '爱沙尼亚', IS: '冰岛', NG: '尼日利亚', EG: '埃及', PK: '巴基斯坦',
+  BD: '孟加拉', KH: '柬埔寨', MM: '缅甸', LA: '老挝', MN: '蒙古',
+  NP: '尼泊尔', LK: '斯里兰卡', QA: '卡塔尔', SA: '沙特', KW: '科威特',
+  BH: '巴林', OM: '阿曼', RS: '塞尔维亚', HR: '克罗地亚', SI: '斯洛文尼亚',
+  MD: '摩尔多瓦', GE: '格鲁吉亚', AM: '亚美尼亚', AZ: '阿塞拜疆', UZ: '乌兹别克斯坦',
+  CY: '塞浦路斯', MT: '马耳他', UY: '乌拉圭', PA: '巴拿马', CR: '哥斯达黎加',
+  VE: '委内瑞拉', EC: '厄瓜多尔', MA: '摩洛哥', KE: '肯尼亚', GH: '加纳'
+}
+
+/**
+ * 根据 2 位 ISO 国家代码获取标准国家信息对象
+ */
+export function getCountryInfoByCode(code) {
+  const cc = String(code || '').trim().toUpperCase()
+  if (!cc || cc === 'XX' || cc === 'T1' || cc === 'UN') return null
+  const normalized = cc === 'UK' ? 'GB' : cc
+  const mapped = CODE_TO_COUNTRY_MAP[normalized]
+  if (mapped) {
+    return {
+      code: mapped.code,
+      flag: mapped.flag,
+      text: mapped.text,
+      fullText: `${mapped.flag} ${mapped.text}`,
+      svg: getFlagSvg(mapped.code)
+    }
+  }
+  const extraName = EXTRA_ISO_COUNTRY_NAMES[normalized] || normalized
+  const flag = codeToFlagEmoji(normalized)
+  return {
+    code: normalized,
+    flag,
+    text: extraName,
+    fullText: `${flag} ${extraName}`,
+    svg: getFlagSvg(normalized)
+  }
+}
+
+/**
+ * 仅根据节点名称解析其声称的国家/地区（不读取实测落地结果，用于与实测国家做一致性对比）
+ */
+export function getNodeNameLocation(node) {
+  const fallback = { code: 'UN', flag: '🌐', text: '未知区域', fullText: '未知区域', svg: getFlagSvg('CF') }
+  if (!node) return fallback
+  const name = String(node.name || '').trim()
+  if (!name) return fallback
+
+  for (const [flag, info] of Object.entries(EMOJI_FLAG_MAP)) {
+    if (name.includes(flag)) {
+      return {
+        code: info.code,
+        flag: info.flag,
+        text: info.text,
+        fullText: `${info.flag} ${info.text}`,
+        svg: getFlagSvg(info.code)
+      }
+    }
+  }
+  for (const rule of LOCATION_RULES) {
+    if (rule.regex.test(name)) {
+      return {
+        code: rule.code,
+        flag: rule.flag,
+        text: rule.text,
+        fullText: `${rule.flag} ${rule.text}`,
+        svg: getFlagSvg(rule.code)
+      }
+    }
+  }
+  return fallback
+}
+
+/**
+ * 获取节点的归属国家/区域信息（优先使用 Mihomo 实测落地出口国家，其次名称/IP解析）
+ * @param {Object} node 节点对象 (包含 name, server, real_country_code, real_ip 等)
  * @param {Object} ipCache IP/域名解析缓存字典
- * @returns {{ code: string, flag: string, text: string, fullText: string }}
+ * @returns {{ code: string, flag: string, text: string, fullText: string, svg: string, verified?: boolean, mismatch?: boolean, claimedText?: string, realIp?: string }}
  */
 export function getNodeLocation(node, ipCache = {}) {
-  const fallback = { code: 'UN', flag: '🌐', text: '未知区域', fullText: '未知区域', svg: getFlagSvg('CF') }
+  const fallback = { code: 'UN', flag: '🌐', text: '未知区域', fullText: '未知区域', svg: getFlagSvg('CF'), verified: false, mismatch: false }
   if (!node) {
     return fallback
   }
@@ -319,13 +406,38 @@ export function getNodeLocation(node, ipCache = {}) {
   const name = String(node.name || '').trim()
   const server = String(node.server || '').trim()
 
-  const makeRes = (code, flag, text, fullText) => ({
+  const makeRes = (code, flag, text, fullText, extra = {}) => ({
     code,
     flag,
     text,
     fullText: fullText || `${flag} ${text}`,
-    svg: getFlagSvg(code)
+    svg: getFlagSvg(code),
+    verified: false,
+    mismatch: false,
+    ...extra
   })
+
+  // 0. 最高优先级：Mihomo 实测真实落地出口国家 (real_country_code)
+  const realCode = String(node.real_country_code || node.raw?.real_country_code || '').trim().toUpperCase()
+  const realIp = String(node.real_ip || node.raw?.real_ip || '').trim()
+  if (realCode && /^[A-Z]{2}$/.test(realCode) && realCode !== 'XX' && realCode !== 'T1') {
+    const info = getCountryInfoByCode(realCode)
+    if (info) {
+      const nameLoc = getNodeNameLocation(node)
+      const isMismatch = nameLoc.code !== 'UN' && nameLoc.code !== 'CF' && nameLoc.code !== info.code
+      const ipPart = realIp ? ` (${realIp})` : ''
+      const fullText = isMismatch
+        ? `实测落地: ${info.flag} ${info.text}${ipPart}（名称标注为 ${nameLoc.text}）`
+        : `实测落地: ${info.flag} ${info.text}${ipPart}`
+      return makeRes(info.code, info.flag, info.text, fullText, {
+        verified: true,
+        realIp,
+        mismatch: isMismatch,
+        claimedCode: isMismatch ? nameLoc.code : '',
+        claimedText: isMismatch ? nameLoc.text : ''
+      })
+    }
+  }
 
   // 1. 检查国旗 Emoji（节点名最显眼的国家标志）
   for (const [flag, info] of Object.entries(EMOJI_FLAG_MAP)) {
@@ -607,5 +719,104 @@ export function getNodeIdentityKey(node) {
   }
   return `${ptype}://${server}:${port}`
 }
+
+/**
+ * 将「名实不符」节点的名称与国旗修正为实测落地国家，并在末尾追加 "-T" 防止与其他节点重名
+ * 例如：
+ *   "🇯🇵 日本15" (实测 新加坡) -> "🇸🇬 新加坡15-T"
+ *   "🇩🇪 德国CF1" (实测 香港) -> "🇭🇰 香港CF1-T"
+ *   "🇯🇵 JP 003" (实测 美国) -> "🇺🇸 美国 003-T"
+ * @param {string} name 原节点名称
+ * @param {{ code: string, flag: string, text: string, claimedCode?: string, claimedText?: string }} realLoc getNodeLocation 返回的实测落地信息
+ * @returns {string} 修正后的节点名称
+ */
+export function correctNodeNameToRealCountry(name, realLoc) {
+  const orig = String(name || '').trim()
+  if (!orig || !realLoc || !realLoc.text || realLoc.code === 'UN' || realLoc.code === 'CF') {
+    return orig
+  }
+
+  const targetText = realLoc.text.split('·')[0].trim()
+  const targetFlag = (realLoc.flag && realLoc.flag !== '🌐') ? realLoc.flag : ''
+
+  // 1. 移除所有国旗 Emoji 及其紧邻空格
+  let body = orig.replace(/[\u{1F1E6}-\u{1F1FF}]{2}\s*/gu, '').trim()
+  for (const flag of Object.keys(EMOJI_FLAG_MAP)) {
+    if (body.includes(flag)) {
+      body = body.split(flag).join('').trim()
+    }
+  }
+
+  // 2. 将名称中原先标注的错误国家关键词替换为真实落地国家名称
+  const claimedCode = realLoc.claimedCode || ''
+  let replaced = false
+
+  if (claimedCode === 'HK') {
+    const next = body.replace(/中国\s*香港|香港|深港|广港|沪港|京港/i, targetText)
+    if (next !== body) {
+      body = next
+      replaced = true
+    }
+  } else if (claimedCode === 'TW') {
+    const next = body.replace(/中国\s*台湾|台湾|台北|台中|高雄|深台|广台|沪台/i, targetText)
+    if (next !== body) {
+      body = next
+      replaced = true
+    }
+  }
+
+  if (!replaced && claimedCode) {
+    const rule = LOCATION_RULES.find(r => r.code === claimedCode)
+    if (rule) {
+      // 拆分正则：优先精准替换中文地名（不吞边界字符），其次替换英文/2位代码（保留前后分隔符）
+      const src = rule.regex.source
+      const parts = src.split('|')
+      const cnParts = parts.filter(p => /[\u4e00-\u9fa5]/.test(p))
+      if (cnParts.length > 0) {
+        const cnRegex = new RegExp(cnParts.join('|'), 'i')
+        if (cnRegex.test(body)) {
+          body = body.replace(cnRegex, targetText)
+          replaced = true
+        }
+      }
+      if (!replaced) {
+        // 提取英文词组/2位代码并保留边界字符
+        const enMatch = src.match(/\(\?:([^)]+)\)/g)
+        if (enMatch && enMatch.length >= 2) {
+          const tokensGroup = enMatch[1]
+          const enRegex = new RegExp(`(^|[^a-zA-Z])${tokensGroup}([^a-zA-Z]|$)`, 'i')
+          if (enRegex.test(body)) {
+            body = body.replace(enRegex, `$1${targetText}$2`)
+            replaced = true
+          }
+        }
+      }
+    }
+  }
+
+  if (!replaced && realLoc.claimedText) {
+    const idx = body.indexOf(realLoc.claimedText)
+    if (idx !== -1) {
+      body = body.slice(0, idx) + targetText + body.slice(idx + realLoc.claimedText.length)
+      replaced = true
+    }
+  }
+
+  if (!replaced) {
+    body = `${targetText} ${body}`.trim()
+  }
+
+  // 3. 拼回实测落地国旗前缀
+  let result = targetFlag ? `${targetFlag} ${body}` : body
+  result = result.replace(/\s{2,}/g, ' ').trim()
+
+  // 4. 末尾追加 "-T" 防重名（若已带 "-T" 则不重复追加）
+  if (!/-T$/i.test(result)) {
+    result = `${result}-T`
+  }
+
+  return result
+}
+
 
 
