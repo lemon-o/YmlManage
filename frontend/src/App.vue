@@ -1094,7 +1094,7 @@
               <button class="xui-std-btn btn-sm" :disabled="testingProfileDelays" @click="handleTestAllProfileNodesDelay">
                 <el-icon v-if="!testingProfileDelays"><Odometer /></el-icon>
                 <el-icon v-else class="is-loading"><Loading /></el-icon>
-                <span>{{ testingProfileDelays ? '真延迟测定中...' : '真延迟测试 (Unified)' }}</span>
+                <span>{{ testingProfileDelays ? '真延迟测定中...' : '真延迟测试' }}</span>
               </button>
               <!-- 未选中节点时显示【添加节点】，单选/全选后改为【编辑】按钮 -->
               <button
@@ -1143,18 +1143,46 @@
             </div>
           </div>
 
-          <!-- 订阅源筛选页签 (第一项固定为【全部】，后续项根据节点所属订阅源自动生成) -->
+          <!-- 订阅源筛选页签 (第一项固定为【全部】，后续项根据节点所属订阅源自动生成) + 实测真实落地 / 修正并归类 -->
           <div class="editor-source-tabs-bar">
             <button
               v-for="tab in availableProxySourceTabs"
               :key="tab.value"
               type="button"
               class="source-pill-tab"
-              :class="{ active: activeProxySourceTab === tab.value }"
+              :class="{
+                active: activeProxySourceTab === tab.value,
+                'mismatch-tab': tab.isMismatchTab
+              }"
+              :title="tab.isMismatchTab ? '筛选节点名称标注国家与实测落地出口国家不一致的节点' : `${tab.label} (${tab.count})`"
               @click="activeProxySourceTab = tab.value"
             >
+              <span v-if="tab.isMismatchTab" style="margin-right: 4px;">⚠️</span>
               <span>{{ tab.label }}</span>
               <span class="source-pill-badge">{{ tab.count }}</span>
+            </button>
+
+            <button
+              v-if="activeProxySourceTab === '__MISMATCH__'"
+              type="button"
+              class="source-pill-tab country-fix-btn"
+              title="将当前「名实不符」页签下所有节点的名称与国旗修正为实测落地国家，末尾追加 -T 并同步更新所有策略组引用"
+              @click="handleFixEditorMismatchNodes"
+            >
+              <el-icon :size="13" style="margin-right: 5px;"><Edit /></el-icon>
+              <span>修正并归类 ({{ currentTabProxies.length }})</span>
+            </button>
+            <button
+              v-else-if="editorProxies.length > 0"
+              type="button"
+              class="source-pill-tab country-probe-btn"
+              :disabled="probingEditorCountries"
+              :title="selectedEditorNodeNames.length > 0 ? `经由 Mihomo 实测已勾选的 ${selectedEditorNodeNames.length} 个节点的真实出口落地国家` : '经由 Mihomo 实测当前页签下所有节点的真实出口落地国家'"
+              @click="handleProbeEditorRealCountries"
+            >
+              <el-icon v-if="probingEditorCountries" class="is-loading" :size="13" style="margin-right: 5px;"><Loading /></el-icon>
+              <el-icon v-else :size="13" style="margin-right: 5px;"><Location /></el-icon>
+              <span>{{ probingEditorCountries ? '实测落地中...' : (selectedEditorNodeNames.length > 0 ? `实测已选落地 (${selectedEditorNodeNames.length})` : '实测真实落地') }}</span>
             </button>
           </div>
 
@@ -1212,6 +1240,22 @@
                 <span v-else class="loc-flag">{{ getNodeLocation(node, ipLocationMap).flag }}</span>
                 <span class="loc-text" :title="getNodeLocation(node, ipLocationMap).fullText">
                   {{ getNodeLocation(node, ipLocationMap).text }}
+                </span>
+                <span
+                  v-if="getNodeLocation(node, ipLocationMap).mismatch"
+                  class="node-mismatch-pill"
+                  style="margin-left: auto; margin-right: 0;"
+                  :title="getNodeLocation(node, ipLocationMap).fullText"
+                >
+                  实测: {{ getNodeLocation(node, ipLocationMap).text }}
+                </span>
+                <span
+                  v-else-if="node.probe_failed"
+                  class="node-probe-failed-pill"
+                  style="margin-left: auto; margin-right: 0;"
+                  title="该节点在实测落地国家时超时或未响应，当前仍按节点名称归类"
+                >
+                  未测出
                 </span>
               </div>
 
@@ -3281,21 +3325,36 @@ const availableProxySourceTabs = computed(() => {
     {
       label: '全部',
       value: 'ALL',
-      count: editorProxies.value.length
+      count: editorProxies.value.length,
+      isMismatchTab: false
     }
   ]
 
   const map = new Map()
+  let mismatchCount = 0
   for (const node of editorProxies.value) {
     const src = getNodeSubSource(node)
     map.set(src, (map.get(src) || 0) + 1)
+    if (getNodeLocation(node, ipLocationMap.value).mismatch) {
+      mismatchCount++
+    }
   }
 
   for (const [srcName, count] of map.entries()) {
     tabs.push({
       label: srcName,
       value: srcName,
-      count
+      count,
+      isMismatchTab: false
+    })
+  }
+
+  if (mismatchCount > 0) {
+    tabs.push({
+      label: '名实不符',
+      value: '__MISMATCH__',
+      count: mismatchCount,
+      isMismatchTab: true
     })
   }
 
@@ -3322,8 +3381,120 @@ const currentTabProxies = computed(() => {
   if (activeProxySourceTab.value === 'ALL') {
     return editorProxies.value
   }
+  if (activeProxySourceTab.value === '__MISMATCH__') {
+    return editorProxies.value.filter(node => getNodeLocation(node, ipLocationMap.value).mismatch)
+  }
   return editorProxies.value.filter(node => getNodeSubSource(node) === activeProxySourceTab.value)
 })
+
+const probingEditorCountries = ref(false)
+
+const handleProbeEditorRealCountries = async () => {
+  if (probingEditorCountries.value) return
+  let targets = []
+  if (selectedEditorNodeNames.value.length > 0) {
+    const nameSet = new Set(selectedEditorNodeNames.value)
+    targets = editorProxies.value.filter(p => nameSet.has(p.name))
+  } else {
+    targets = filteredEditorProxies.value
+  }
+  if (targets.length === 0) {
+    ElMessage.warning('当前没有可探测的节点')
+    return
+  }
+
+  probingEditorCountries.value = true
+  try {
+    const idxMap = new Map()
+    const payload = targets.map((p, i) => {
+      const pid = `ep_${i}`
+      idxMap.set(pid, p)
+      return { id: pid, raw: p }
+    })
+    const res = await api.probeNodeCountries(payload, 4.5)
+    const map = res.data?.results || {}
+    let updated = 0
+    let mismatchNum = 0
+
+    for (const [pid, node] of idxMap.entries()) {
+      const info = map[pid]
+      if (info && info.real_country_code) {
+        node.real_country_code = info.real_country_code
+        node.real_ip = info.real_ip || ''
+        node.probe_failed = false
+        updated++
+        const loc = getNodeLocation(node, ipLocationMap.value)
+        if (loc.mismatch) mismatchNum++
+      } else if (!node.real_country_code) {
+        node.probe_failed = true
+      }
+    }
+
+    if (updated > 0) {
+      const extra = mismatchNum > 0 ? `，发现 ${mismatchNum} 个名实不符节点` : ''
+      ElMessage.success(`实测完成：已确认 ${updated}/${targets.length} 个节点的真实落地国家${extra}`)
+    } else {
+      ElMessage.info('探测完成，目标节点暂未返回落地国家信息（可能屏蔽了探测地址或节点超时）')
+    }
+  } catch (err) {
+    ElMessage.error('实测落地国家失败: ' + (err.response?.data?.detail || err.message))
+  } finally {
+    probingEditorCountries.value = false
+  }
+}
+
+const handleFixEditorMismatchNodes = () => {
+  const targets = editorProxies.value.filter(node => getNodeLocation(node, ipLocationMap.value).mismatch)
+  if (targets.length === 0) {
+    ElMessage.info('当前没有需要修正的名实不符节点')
+    return
+  }
+
+  const usedNames = new Set(editorProxies.value.map(p => p.name))
+  let fixedCount = 0
+
+  targets.forEach(node => {
+    const loc = getNodeLocation(node, ipLocationMap.value)
+    if (!loc.mismatch) return
+    const oldName = node.name
+    let newName = correctNodeNameToRealCountry(oldName, loc)
+    if (!newName || newName === oldName) return
+
+    // 防止重名冲突
+    if (usedNames.has(newName)) {
+      let suffix = 2
+      while (usedNames.has(`${newName}-${suffix}`)) {
+        suffix++
+      }
+      newName = `${newName}-${suffix}`
+    }
+
+    usedNames.delete(oldName)
+    usedNames.add(newName)
+    node.name = newName
+
+    // 同步更新所有策略组中对该节点的引用
+    editorGroups.value.forEach(g => {
+      if (Array.isArray(g.proxies) && g.proxies.includes(oldName)) {
+        const replaced = g.proxies.map(pName => (pName === oldName ? newName : pName))
+        g.proxies = Array.from(new Set(replaced))
+      }
+    })
+
+    // 同步更新多选状态
+    const selIdx = selectedEditorNodeNames.value.indexOf(oldName)
+    if (selIdx !== -1) {
+      selectedEditorNodeNames.value[selIdx] = newName
+    }
+
+    fixedCount++
+  })
+
+  if (fixedCount > 0) {
+    activeProxySourceTab.value = 'ALL'
+    ElMessage.success(`已修正并归类 ${fixedCount} 个节点，并同步更新策略组引用（请点击「保存更改」写入母本）`)
+  }
+}
 
 // 在当前页签节点基础上按搜索词过滤
 const filteredEditorProxies = computed(() => {
@@ -5224,8 +5395,15 @@ const handleSaveEditorData = async () => {
     if (editorActiveTab.value === 'yaml') {
       await api.saveRawYaml(editorProfileName.value, rawYamlContent.value)
     } else {
+      const cleanProxies = editorProxies.value.map(p => {
+        const copy = { ...p }
+        delete copy.real_country_code
+        delete copy.real_ip
+        delete copy.probe_failed
+        return copy
+      })
       await api.saveProfileStructure(editorProfileName.value, {
-        proxies: editorProxies.value,
+        proxies: cleanProxies,
         proxy_groups: editorGroups.value,
         rules: editorRules.value
       })
@@ -8375,19 +8553,22 @@ const handleDeleteSource = async (id) => {
   box-shadow: 0 2px 8px rgba(33, 89, 211, 0.35);
 }
 
-.country-pill-tab.mismatch-tab {
+.country-pill-tab.mismatch-tab,
+.source-pill-tab.mismatch-tab {
   border-color: rgba(210, 153, 34, 0.4);
   color: #eab308;
   background: rgba(210, 153, 34, 0.08);
 }
 
-.country-pill-tab.mismatch-tab:hover {
+.country-pill-tab.mismatch-tab:hover,
+.source-pill-tab.mismatch-tab:hover {
   background: rgba(210, 153, 34, 0.16);
   border-color: rgba(234, 179, 8, 0.6);
   color: #fde047;
 }
 
-.country-pill-tab.mismatch-tab.active {
+.country-pill-tab.mismatch-tab.active,
+.source-pill-tab.mismatch-tab.active {
   background: #b45309;
   border-color: #d97706;
   color: #ffffff;
