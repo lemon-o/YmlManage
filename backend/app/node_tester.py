@@ -479,6 +479,10 @@ class MihomoSession:
         self.last_active = time.time()
         api_base = f"http://127.0.0.1:{self.ext_port}"
         sem = asyncio.Semaphore(concurrency)
+        # 对重型隧道协议 (MASQUE / OpenVPN / WireGuard) 限制为 2 并发 + 错峰间隔，
+        # 避免短时间内向光猫/主路由与运营商出口猛冲几十路 UDP/VPN 握手导致宽带瞬时限流或断流
+        heavy_sem = asyncio.Semaphore(2)
+        heavy_types = {"masque", "openvpn", "wireguard"}
         timeout_ms = int(timeout * 1000)
 
         total_proxies = len(self.proxy_keys)
@@ -494,8 +498,10 @@ class MihomoSession:
             async def check_delay(key: str):
                 nonlocal completed_count, alive_count
                 res_node = None
-                async with sem:
-                    orig_node = self.node_mapping.get(key)
+                orig_node = self.node_mapping.get(key)
+                p_type = str((orig_node or {}).get("type", "")).strip().lower()
+                active_sem = heavy_sem if p_type in heavy_types else sem
+                async with active_sem:
                     if orig_node:
                         try:
                             res = await client.get(
@@ -516,6 +522,8 @@ class MihomoSession:
                             orig_node["proxy_key"] = key
                             if not filter_dead:
                                 res_node = orig_node
+                        if p_type in heavy_types:
+                            await asyncio.sleep(0.18)
 
                 completed_count += 1
                 if res_node is not None and res_node.get("delay", -1) > 0:
