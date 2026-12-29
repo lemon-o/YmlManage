@@ -289,7 +289,12 @@ class MihomoSession:
 
         return filter_valid_batch(current)
 
-    async def start(self, nodes: List[Dict[str, Any]], geo_workers: int = 0) -> bool:
+    async def start(
+        self,
+        nodes: List[Dict[str, Any]],
+        geo_workers: int = 0,
+        relay_proxies: Optional[List[Dict[str, Any]]] = None
+    ) -> bool:
         async with self._lock:
             self.stop()
             if not MIHOMO_PATH.exists():
@@ -318,9 +323,47 @@ class MihomoSession:
                 "_probe_id",
             )
 
+            # 检查本批待测节点中是否包含链式落地节点（带 dialer-proxy）
+            has_landing_in_batch = any(
+                isinstance(n, dict)
+                and not is_ad_or_fake_node(n)
+                and bool(n.get("dialer-proxy") and str(n.get("dialer-proxy")).strip())
+                for n in nodes
+            )
+
+            # 若包含链式落地节点且传入了母本前置节点，则构造跳板节点与 RELAY_AUTO 自动选优中转组
+            relay_proxy_dicts: List[Dict[str, Any]] = []
+            relay_proxy_keys: List[str] = []
+            if has_landing_in_batch and relay_proxies:
+                for r_idx, rp in enumerate(relay_proxies):
+                    if not isinstance(rp, dict) or is_ad_or_fake_node(rp):
+                        continue
+                    # 跳过同样带 dialer-proxy 的落地节点与重型隧道，优先用稳定高速的自建/普通节点当跳板
+                    if rp.get("dialer-proxy") and str(rp.get("dialer-proxy")).strip():
+                        continue
+                    if str(rp.get("type") or "").strip().lower() in ("openvpn", "masque"):
+                        continue
+                    rc = dict(rp)
+                    for sk in strip_test_keys:
+                        rc.pop(sk, None)
+                    r_key = f"R_{r_idx}_{rc.get('type', 'relay')}"
+                    rc["name"] = r_key
+                    if not rc.get("sni") and rc.get("server"):
+                        rc["sni"] = rc.get("server")
+                    rc["skip-cert-verify"] = True
+                    relay_proxy_dicts.append(rc)
+                    relay_proxy_keys.append(r_key)
+                    if len(relay_proxy_dicts) >= 8:
+                        break
+
+            use_relay_group = len(relay_proxy_dicts) > 0
+            landing_keys: List[str] = []
+            normal_keys: List[str] = []
+
             for idx, n in enumerate(nodes):
                 if is_ad_or_fake_node(n):
                     continue
+                is_landing = bool(n.get("dialer-proxy") and str(n.get("dialer-proxy")).strip())
                 c = dict(n)
                 for sk in strip_test_keys:
                     c.pop(sk, None)
@@ -329,18 +372,31 @@ class MihomoSession:
                 if not c.get("sni") and c.get("server"):
                     c["sni"] = c.get("server")
                 c["skip-cert-verify"] = True
+                # 链式落地节点在测速时自动借用母本跳板组 RELAY_AUTO，避免大陆直连 OpenVPN 全部超时
+                if is_landing and use_relay_group:
+                    c["dialer-proxy"] = "RELAY_AUTO"
                 test_proxies.append(c)
                 self.node_mapping[node_key] = n
-                self.proxy_keys.append(node_key)
+                if is_landing:
+                    landing_keys.append(node_key)
+                else:
+                    normal_keys.append(node_key)
+
+            # 测速顺序：优先测试落地节点，再测试前置/普通节点，避免前置大批量 UDP 触发上游限流后导致落地节点测不出来
+            self.proxy_keys = landing_keys + normal_keys
 
             if not test_proxies:
                 return False
 
-            # 通过公共 DoH 获取节点服务器的真实公网 IP，注入 hosts，免疫本地 Fake-IP 欺骗
-            target_domains = [p.get("server") for p in test_proxies if p.get("server")]
+            # 通过公共 DoH 获取节点服务器（含跳板节点）的真实公网 IP，注入 hosts，免疫本地 Fake-IP 欺骗
+            target_domains = [
+                p.get("server")
+                for p in (test_proxies + relay_proxy_dicts)
+                if p.get("server")
+            ]
             hosts_map = await resolve_domains_via_doh(target_domains)
 
-            base_config = {
+            base_config: Dict[str, Any] = {
                 "mixed-port": self.mixed_port,
                 "external-controller": f"127.0.0.1:{self.ext_port}",
                 "mode": "global",
@@ -361,13 +417,40 @@ class MihomoSession:
 
             config_path = os.path.join(self.temp_dir, "config.yaml")
 
+            # 若启用了母本跳板组，先校验跳板节点，确保 RELAY_AUTO 合法可用
+            valid_relays: List[Dict[str, Any]] = []
+            if use_relay_group:
+                valid_relays = await asyncio.to_thread(
+                    self._validate_and_prune_proxies,
+                    base_config,
+                    relay_proxy_dicts,
+                    config_path
+                )
+                if valid_relays:
+                    base_config["proxy-groups"] = [{
+                        "name": "RELAY_AUTO",
+                        "type": "url-test",
+                        "url": DEFAULT_TEST_URL,
+                        "interval": 300,
+                        "tolerance": 50,
+                        "lazy": False,
+                        "proxies": [r["name"] for r in valid_relays]
+                    }]
+                else:
+                    # 跳板节点全部无效时，退回剥离 dialer-proxy
+                    for p in test_proxies:
+                        p.pop("dialer-proxy", None)
+
             # 预检并自动剔除当前内核无法解析的单个坏节点/不支持协议，避免拖垮整批测速
-            valid_proxies = await asyncio.to_thread(
+            combined_for_validate = valid_relays + test_proxies
+            valid_combined = await asyncio.to_thread(
                 self._validate_and_prune_proxies,
                 base_config,
-                test_proxies,
+                combined_for_validate,
                 config_path
             )
+            relay_key_set = {r["name"] for r in valid_relays}
+            valid_proxies = [p for p in valid_combined if p["name"] not in relay_key_set]
             valid_keys = {p["name"] for p in valid_proxies}
             for k in self.proxy_keys:
                 if k not in valid_keys:
@@ -376,20 +459,21 @@ class MihomoSession:
                         orig["delay"] = -1
                         orig["proxy_key"] = k
                         self.pruned_nodes.append(orig)
-            self.proxy_keys = [p["name"] for p in valid_proxies]
+            # 保持「落地节点优先，普通节点在后」的顺序
+            self.proxy_keys = [k for k in self.proxy_keys if k in valid_keys]
 
             if not valid_proxies:
                 self.stop()
                 return False
 
             config = dict(base_config)
-            config["proxies"] = valid_proxies
+            config["proxies"] = valid_relays + valid_proxies
 
             # 仅在需要探测真实落地国家时，才启用并发 HTTP Listener 工作池，普通延迟测速零开销
             if geo_workers > 0:
                 worker_count = max(1, min(geo_workers, len(self.proxy_keys)))
                 self.worker_ports = [find_free_port() for _ in range(worker_count)]
-                worker_groups = []
+                worker_groups = list(config.get("proxy-groups") or [])
                 worker_listeners = []
                 group_candidates = self.proxy_keys + ["DIRECT"]
                 for i, w_port in enumerate(self.worker_ports):
@@ -459,6 +543,17 @@ class MihomoSession:
                 self.stop()
                 return False
 
+            # 若启用了母本跳板组 RELAY_AUTO，立刻预热选出最快存活跳板节点，避免首个落地节点踩到失效跳板
+            if valid_relays:
+                try:
+                    async with httpx.AsyncClient(timeout=3.5, trust_env=False) as wclient:
+                        await wclient.get(
+                            f"{api_base}/group/RELAY_AUTO/delay",
+                            params={"url": DEFAULT_TEST_URL, "timeout": 2500}
+                        )
+                except Exception:
+                    pass
+
             self.last_active = time.time()
             return True
 
@@ -468,10 +563,12 @@ class MihomoSession:
         timeout: float = 3.5,
         concurrency: int = 10,
         filter_dead: bool = True,
-        on_progress: Optional[Any] = None
+        on_progress: Optional[Any] = None,
+        cancel_event: Optional[asyncio.Event] = None,
+        skip_types: Optional[set] = None
     ) -> List[Dict[str, Any]]:
         """
-        并发进行延迟检测，支持过滤死节点或保留标记为超时，支持实时进度回调
+        并发进行延迟检测，支持过滤死节点或保留标记为超时，支持实时进度回调与中途跳过测速
         """
         if not self.is_alive():
             return []
@@ -485,7 +582,22 @@ class MihomoSession:
         heavy_types = {"masque", "openvpn", "wireguard"}
         timeout_ms = int(timeout * 1000)
 
-        total_proxies = len(self.proxy_keys)
+        # 过滤掉需要默认跳过批量测速的协议（如 masque，避免几十路 UDP/QUIC 冲垮光猫/宽带；单点点击时仍可按需测速）
+        skip_type_set = {str(x).strip().lower() for x in (skip_types or set())}
+        active_proxy_keys = []
+        skipped_nodes: List[Dict[str, Any]] = []
+        for k in self.proxy_keys:
+            orig_n = self.node_mapping.get(k)
+            p_t = str((orig_n or {}).get("type", "")).strip().lower()
+            if skip_type_set and p_t in skip_type_set:
+                if orig_n is not None:
+                    orig_n["delay"] = -2
+                    orig_n["proxy_key"] = k
+                    skipped_nodes.append(orig_n)
+            else:
+                active_proxy_keys.append(k)
+
+        total_proxies = len(active_proxy_keys)
         completed_count = 0
         alive_count = 0
 
@@ -497,16 +609,22 @@ class MihomoSession:
         ) as client:
             async def check_delay(key: str):
                 nonlocal completed_count, alive_count
+                if cancel_event and cancel_event.is_set():
+                    return None
                 res_node = None
                 orig_node = self.node_mapping.get(key)
                 p_type = str((orig_node or {}).get("type", "")).strip().lower()
                 active_sem = heavy_sem if p_type in heavy_types else sem
                 async with active_sem:
+                    if cancel_event and cancel_event.is_set():
+                        return None
                     if orig_node:
+                        node_timeout_ms = max(timeout_ms, 5000) if orig_node.get("dialer-proxy") else timeout_ms
                         try:
                             res = await client.get(
                                 f"{api_base}/proxies/{key}/delay",
-                                params={"url": test_url, "timeout": timeout_ms}
+                                params={"url": test_url, "timeout": node_timeout_ms},
+                                timeout=(node_timeout_ms / 1000.0) + 1.2
                             )
                             if res.status_code == 200:
                                 data = res.json()
@@ -515,8 +633,12 @@ class MihomoSession:
                                     orig_node["delay"] = d
                                     orig_node["proxy_key"] = key
                                     res_node = orig_node
+                        except asyncio.CancelledError:
+                            raise
                         except Exception:
                             pass
+                        if cancel_event and cancel_event.is_set():
+                            return res_node
                         if not res_node:
                             orig_node["delay"] = -1
                             orig_node["proxy_key"] = key
@@ -537,10 +659,52 @@ class MihomoSession:
 
                 return res_node
 
-            tasks = [check_delay(k) for k in self.proxy_keys]
-            results = await asyncio.gather(*tasks)
+            async def run_batch(batch_keys: List[str]) -> List[Any]:
+                if not batch_keys:
+                    return []
+                tasks = [asyncio.create_task(check_delay(k)) for k in batch_keys]
+                if cancel_event is not None:
+                    gather_fut = asyncio.gather(*tasks, return_exceptions=True)
+                    cancel_task = asyncio.create_task(cancel_event.wait())
+                    done, _ = await asyncio.wait(
+                        {gather_fut, cancel_task},
+                        return_when=asyncio.FIRST_COMPLETED
+                    )
+                    if cancel_task in done and not gather_fut.done():
+                        for t in tasks:
+                            if not t.done():
+                                t.cancel()
+                        await asyncio.gather(*tasks, return_exceptions=True)
+                    else:
+                        cancel_task.cancel()
+                        try:
+                            await cancel_task
+                        except asyncio.CancelledError:
+                            pass
+                    return [
+                        t.result() for t in tasks
+                        if t.done() and not t.cancelled() and not t.exception()
+                    ]
+                return await asyncio.gather(*tasks)
+
+            # 分两阶段执行：先测完所有链式落地节点，再测普通/前置节点（防止前置大批量 UDP 先把上游宽带冲爆导致后面的落地节点测不出）
+            landing_batch = [
+                k for k in active_proxy_keys
+                if self.node_mapping.get(k, {}).get("dialer-proxy")
+            ]
+            other_batch = [
+                k for k in active_proxy_keys
+                if not self.node_mapping.get(k, {}).get("dialer-proxy")
+            ]
+            results: List[Any] = []
+            if landing_batch:
+                results.extend(await run_batch(landing_batch))
+            if other_batch and not (cancel_event and cancel_event.is_set()):
+                results.extend(await run_batch(other_batch))
 
         alive = [r for r in results if r is not None]
+        if not filter_dead and skipped_nodes:
+            alive.extend(skipped_nodes)
         if not filter_dead and self.pruned_nodes:
             alive.extend(self.pruned_nodes)
         # 存活节点按延迟升序排列，超时节点(-1)排在最后
@@ -817,26 +981,40 @@ async def test_and_filter_nodes(
     filter_dead: bool = True,
     on_progress: Optional[Any] = None,
     detect_country: bool = False,
-    on_geo_progress: Optional[Any] = None
+    on_geo_progress: Optional[Any] = None,
+    cancel_event: Optional[asyncio.Event] = None,
+    relay_proxies: Optional[List[Dict[str, Any]]] = None,
+    skip_types: Optional[set] = None
 ) -> List[Dict[str, Any]]:
     """
     使用内置 Mihomo 官方内核执行真实延迟测试（Unified Delay 统一真实 RTT 延迟算法）。
     剔除本地至节点握手协议差异干扰，精确测量首字节真实响应时延 (TTFB / RTT)，支持死节点精准过滤。
-    支持实时进度回调，测试完毕立即自动清理释放内核资源。
+    支持实时进度回调、中途跳过测速，以及为链式落地节点自动注入母本跳板组测速。
     """
     if not nodes:
         return []
 
+    if cancel_event and cancel_event.is_set():
+        return []
+
     if MIHOMO_PATH.exists():
-        started = await session_manager.start(nodes, geo_workers=10 if detect_country else 0)
+        started = await session_manager.start(
+            nodes,
+            geo_workers=10 if detect_country else 0,
+            relay_proxies=relay_proxies
+        )
         if started:
             try:
+                if cancel_event and cancel_event.is_set():
+                    return []
                 alive = await session_manager.test_delays(
                     test_url=test_url,
                     timeout=timeout,
                     concurrency=concurrency,
                     filter_dead=filter_dead,
-                    on_progress=on_progress
+                    on_progress=on_progress,
+                    cancel_event=cancel_event,
+                    skip_types=skip_types
                 )
                 if detect_country:
                     alive_keys = [

@@ -77,6 +77,7 @@ export const fetchNodesStream = (data, signal) => {
     signal
   })
 }
+export const skipFetchTest = (taskId) => api.post(`/nodes/fetch-skip/${encodeURIComponent(taskId)}`)
 export const importNodes = (data) => api.post('/nodes/import', data)
 export const testNodesDelay = (data) => api.post('/nodes/test-delays', data)
 export const probeNodeCountries = (nodes, timeout = 4.5) => api.post('/nodes/probe-countries', { nodes, timeout })

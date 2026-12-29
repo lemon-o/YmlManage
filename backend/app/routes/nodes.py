@@ -21,6 +21,21 @@ class FetchNodesRequest(BaseModel):
     custom_ua: Optional[str] = Field(default=None, description="自定义 User-Agent")
     filter_dead: Optional[bool] = Field(default=True, description="是否自动剔除没有延迟的节点")
     test_url: Optional[str] = Field(default=None, description="自定义测速/测延迟接口 URL")
+    task_id: Optional[str] = Field(default=None, description="前端传入的任务 ID，用于中途触发跳过测速")
+
+
+# 记录正在执行的流式提取任务的跳过测速事件
+_fetch_skip_events: Dict[str, asyncio.Event] = {}
+
+
+@router.post("/fetch-skip/{task_id}")
+async def skip_fetch_delay_test(task_id: str):
+    """在提取节点进度弹窗中点击「跳过测试」时，立即中止剩余测速并直接返回已解析节点"""
+    ev = _fetch_skip_events.get(task_id)
+    if ev is not None:
+        ev.set()
+        return {"success": True, "skipped": True}
+    return {"success": True, "skipped": False}
 
 
 def resolve_sub_source_name(req_source_name: Optional[str], url: str) -> str:
@@ -67,6 +82,18 @@ class TestNodesDelayRequest(BaseModel):
     nodes: List[Dict[str, Any]] = Field(..., description="要测试延迟的节点列表")
     test_url: Optional[str] = Field(default=None, description="测试 URL")
     timeout: Optional[float] = Field(default=3.5, description="超时秒数")
+    profile_name: Optional[str] = Field(default=None, description="当前母本名称（用于为链式落地节点提供跳板前置节点）")
+
+
+def _load_profile_relay_proxies(profile_name: Optional[str]) -> List[Dict[str, Any]]:
+    """从指定母本读取普通前置节点，作为链式落地节点测速时的跳板"""
+    if not profile_name:
+        return []
+    try:
+        st = YamlManager.get_profile_structure(profile_name)
+        return st.get("proxies") or []
+    except Exception:
+        return []
 
 
 class IpLookupRequest(BaseModel):
@@ -96,6 +123,10 @@ async def fetch_nodes_stream(req: FetchNodesRequest):
 
     async def event_generator():
         queue = asyncio.Queue()
+        task_key = (req.task_id or "").strip()
+        skip_event = asyncio.Event()
+        if task_key:
+            _fetch_skip_events[task_key] = skip_event
 
         async def worker():
             try:
@@ -174,16 +205,22 @@ async def fetch_nodes_stream(req: FetchNodesRequest):
                             "stage": "probing"
                         })
 
-                # 并发执行真实延迟测试（保留全部节点，以便前端可在“本次提取(全部)”和“有效可用”卡片间切换查看）
-                await test_and_filter_nodes_session(
-                    raw_nodes,
-                    test_url=active_test_url,
-                    concurrency=10,
-                    timeout=3.5,
-                    filter_dead=False,
-                    on_progress=on_delay_progress
-                )
+                # 并发执行真实延迟测试（默认跳过 masque 批量测速防冲垮光猫/宽带，且支持中途点击「跳过测试」）
+                if not skip_event.is_set():
+                    relay_proxies = _load_profile_relay_proxies(req.profile_name)
+                    await test_and_filter_nodes_session(
+                        raw_nodes,
+                        test_url=active_test_url,
+                        concurrency=10,
+                        timeout=3.5,
+                        filter_dead=False,
+                        on_progress=on_delay_progress,
+                        cancel_event=skip_event,
+                        relay_proxies=relay_proxies,
+                        skip_types={"masque"}
+                    )
 
+                was_skipped = skip_event.is_set()
                 processed_nodes = []
                 new_count = 0
                 existing_count = 0
@@ -206,19 +243,27 @@ async def fetch_nodes_stream(req: FetchNodesRequest):
                     node_sub = str(node.get("sub_source") or resolved_sub_source)
                     node["sub_source"] = node_sub
 
-                    delay = node.get("delay", -1)
                     is_ad = is_ad_or_fake_node(node)
-                    is_alive = (not is_ad) and (delay > 0)
-                    is_filtered = not is_alive
-                    filter_reason = "广告/非节点" if is_ad else ("超时" if delay <= 0 else "")
+                    has_tested_delay = "delay" in node and node.get("delay") is not None
+                    if (was_skipped and not has_tested_delay and not is_ad) or (node.get("delay") == -2 and not is_ad):
+                        # 跳过测速或默认跳过的重型协议（如 masque），标记为 -2（未测速），展示在卡片池中供按需点击单测
+                        delay = -2
+                        node["delay"] = -2
+                        is_filtered = False
+                        filter_reason = ""
+                        alive_count += 1
+                    else:
+                        delay = node.get("delay", -1)
+                        is_alive = (not is_ad) and (delay > 0)
+                        is_filtered = not is_alive
+                        filter_reason = "广告/非节点" if is_ad else ("超时" if delay <= 0 else "")
+                        if is_alive:
+                            alive_count += 1
+                        else:
+                            filtered_count += 1
 
                     node["is_filtered"] = is_filtered
                     node["filter_reason"] = filter_reason
-
-                    if is_alive:
-                        alive_count += 1
-                    else:
-                        filtered_count += 1
 
                     p_type = str(node.get("type", "unknown")).lower()
                     if node.get("ports"):
@@ -255,7 +300,12 @@ async def fetch_nodes_stream(req: FetchNodesRequest):
                     "type": "done",
                     "step": 4,
                     "percent": 100,
-                    "msg": f"提取与延迟过滤完成！共 {total_raw} 个原始节点 (有效 {alive_count}，已过滤 {filtered_count})",
+                    "msg": (
+                        f"已跳过剩余测速，共载入 {total_raw} 个节点（可点击单个卡片延迟按需测速）"
+                        if was_skipped
+                        else f"提取与延迟过滤完成！共 {total_raw} 个原始节点 (有效 {alive_count}，已过滤 {filtered_count})"
+                    ),
+                    "skipped": was_skipped,
                     "total_raw": total_raw,
                     "total": len(processed_nodes),
                     "alive_count": alive_count,
@@ -272,6 +322,8 @@ async def fetch_nodes_stream(req: FetchNodesRequest):
                     "msg": f"提取过程中发生异常: {str(e)}"
                 })
             finally:
+                if task_key:
+                    _fetch_skip_events.pop(task_key, None)
                 await queue.put(None)
 
         task = asyncio.create_task(worker())
@@ -320,12 +372,15 @@ async def fetch_nodes_from_subscription(req: FetchNodesRequest):
     available_groups = summary.get("groups", [])
     active_test_url = (req.test_url.strip() if req.test_url and req.test_url.strip() else None) or summary.get("test_url") or DEFAULT_TEST_URL
 
+    relay_proxies = _load_profile_relay_proxies(req.profile_name)
     await test_and_filter_nodes_session(
         raw_nodes,
         test_url=active_test_url,
         concurrency=10,
         timeout=3.5,
-        filter_dead=False
+        filter_dead=False,
+        relay_proxies=relay_proxies,
+        skip_types={"masque"}
     )
 
     processed_nodes = []
@@ -352,17 +407,21 @@ async def fetch_nodes_from_subscription(req: FetchNodesRequest):
 
         delay = node.get("delay", -1)
         is_ad = is_ad_or_fake_node(node)
-        is_alive = (not is_ad) and (delay > 0)
-        is_filtered = not is_alive
-        filter_reason = "广告/非节点" if is_ad else ("超时" if delay <= 0 else "")
+        if delay == -2 and not is_ad:
+            is_filtered = False
+            filter_reason = ""
+            alive_count += 1
+        else:
+            is_alive = (not is_ad) and (delay > 0)
+            is_filtered = not is_alive
+            filter_reason = "广告/非节点" if is_ad else ("超时" if delay <= 0 else "")
+            if is_alive:
+                alive_count += 1
+            else:
+                filtered_count += 1
 
         node["is_filtered"] = is_filtered
         node["filter_reason"] = filter_reason
-
-        if is_alive:
-            alive_count += 1
-        else:
-            filtered_count += 1
 
         p_type = str(node.get("type", "unknown")).lower()
         if node.get("ports"):
@@ -456,12 +515,14 @@ async def test_nodes_delay_endpoint(req: TestNodesDelayRequest):
         return {"delays": {}}
 
     active_test_url = (req.test_url.strip() if req.test_url and req.test_url.strip() else None) or DEFAULT_TEST_URL
+    relay_proxies = _load_profile_relay_proxies(req.profile_name)
     results = await test_and_filter_nodes_session(
         req.nodes,
         test_url=active_test_url,
         concurrency=10,
         timeout=req.timeout or 3.5,
-        filter_dead=False  # 不过滤，全部返回以便显示延迟或超时
+        filter_dead=False,  # 不过滤，全部返回以便显示延迟或超时
+        relay_proxies=relay_proxies
     )
     delays_map = {n.get("name"): n.get("delay", -1) for n in results}
     return {"delays": delays_map}

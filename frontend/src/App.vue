@@ -592,11 +592,11 @@
                   <span
                     class="node-delay-pill clickable-delay"
                     :class="node.testing_delay ? 'delay-testing' : getDelayClass(node.delay)"
-                    :title="node.testing_delay ? '正在重测真实延迟...' : (node.delay > 0 ? `${node.delay} ms (点击重新测速)` : '点击重新测试该节点延迟')"
+                    :title="node.testing_delay ? '正在重测真实延迟...' : (node.delay > 0 ? `${node.delay} ms (点击重新测速)` : (node.delay === -2 ? '已跳过测速，点击测试该节点延迟' : '点击重新测试该节点延迟'))"
                     @click.stop="handleTestSingleFetchedNodeDelay(node)"
                   >
                     <el-icon v-if="node.testing_delay" class="is-loading" style="margin-right: 2px;"><Loading /></el-icon>
-                    {{ node.testing_delay ? '测速中' : ((node.is_filtered && node.filter_reason) ? node.filter_reason : (node.delay > 0 ? `${node.delay} ms` : '超时')) }}
+                    {{ node.testing_delay ? '测速中' : (node.delay === -2 ? '未测速' : ((node.is_filtered && node.filter_reason) ? node.filter_reason : (node.delay > 0 ? `${node.delay} ms` : '超时'))) }}
                   </span>
                 </div>
               </div>
@@ -2139,6 +2139,15 @@
       <template #footer>
         <div class="dialog-footer-actions">
           <button
+            v-if="!fetchProgressData.isDone && !fetchProgressData.isError && fetchProgressData.step >= 2"
+            class="xui-primary-btn"
+            :disabled="skippingFetchTest"
+            @click="skipFetchTestProgress"
+            title="跳过剩余延迟探测，立即展示已解析的节点列表（之后可点击单卡片按需测速）"
+          >
+            {{ skippingFetchTest ? '正在跳过...' : '跳过测试' }}
+          </button>
+          <button
             v-if="!fetchProgressData.isDone && !fetchProgressData.isError"
             class="xui-std-btn"
             @click="cancelFetchProgress"
@@ -2673,12 +2682,27 @@ const getStepClass = (stepNum) => {
   return 'step-pending'
 }
 
+let currentFetchTaskId = ''
+const skippingFetchTest = ref(false)
+
+const skipFetchTestProgress = async () => {
+  if (!currentFetchTaskId || skippingFetchTest.value) return
+  skippingFetchTest.value = true
+  fetchProgressData.value.msg = '正在跳过剩余测速，准备载入节点列表...'
+  try {
+    await api.skipFetchTest(currentFetchTaskId)
+  } catch (err) {
+    console.error('跳过测试请求失败', err)
+  }
+}
+
 const cancelFetchProgress = () => {
   if (fetchAbortController) {
     fetchAbortController.abort()
   }
   fetchProgressVisible.value = false
   fetching.value = false
+  skippingFetchTest.value = false
   ElMessage.info('已取消提取')
 }
 
@@ -4445,6 +4469,8 @@ const handleFetchNodes = async () => {
   }
 
   fetchAbortController = new AbortController()
+  currentFetchTaskId = `fetch_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
+  skippingFetchTest.value = false
 
   try {
     const curSourceName = getActiveExtractSource()
@@ -4454,7 +4480,8 @@ const handleFetchNodes = async () => {
       profile_name: currentProfile.value,
       source_name: curSourceName,
       filter_dead: filterDeadOption.value,
-      test_url: activeTestUrl.value
+      test_url: activeTestUrl.value,
+      task_id: currentFetchTaskId
     }, fetchAbortController.signal)
 
     if (!response.ok) {
@@ -4554,6 +4581,8 @@ const handleFetchNodes = async () => {
     ElMessage.error('提取失败: ' + err.message)
   } finally {
     fetching.value = false
+    skippingFetchTest.value = false
+    currentFetchTaskId = ''
   }
 }
 
@@ -4591,12 +4620,12 @@ const isLandingNode = (node) => {
 }
 
 const aliveNodesCount = computed(() => {
-  return fetchedNodes.value.filter(n => !n.is_filtered && n.delay > 0).length
+  return fetchedNodes.value.filter(n => !n.is_filtered && (n.delay > 0 || n.delay === -2)).length
 })
 
 const rawPoolNodes = computed(() => {
   if (activeNodePoolFilter.value === 'available') {
-    return fetchedNodes.value.filter(n => !n.is_filtered && n.delay > 0)
+    return fetchedNodes.value.filter(n => !n.is_filtered && (n.delay > 0 || n.delay === -2))
   }
   return fetchedNodes.value
 })
@@ -4836,6 +4865,7 @@ const selectOnlyNew = () => {
 }
 
 const getDelayClass = (delay) => {
+  if (delay === -2) return 'delay-none'
   if (!delay || delay <= 0) return 'delay-dead'
   if (delay < 300) return 'delay-fast'
   if (delay < 800) return 'delay-medium'
@@ -4849,7 +4879,8 @@ const handleTestSingleFetchedNodeDelay = async (node) => {
     const payload = { ...(node.raw || node), name: node.name }
     const res = await api.testNodesDelay({
       nodes: [payload],
-      test_url: activeTestUrl.value
+      test_url: activeTestUrl.value,
+      profile_name: currentProfile.value
     })
     const delays = res.data.delays || {}
     const newDelay = delays[node.name] !== undefined ? delays[node.name] : -1
@@ -5482,7 +5513,11 @@ const handleTestAllProfileNodesDelay = async () => {
   const tabLabel = activeProxySourceTab.value === 'ALL' ? '全部' : activeProxySourceTab.value
   ElMessage.info(`正在通过 Mihomo 内核测定【${tabLabel}】的 ${targetNodes.length} 个节点的 Unified Delay 真实 RTT 延迟...`)
   try {
-    const res = await api.testNodesDelay({ nodes: targetNodes, test_url: activeTestUrl.value })
+    const res = await api.testNodesDelay({
+      nodes: targetNodes,
+      test_url: activeTestUrl.value,
+      profile_name: editorProfileName.value || currentProfile.value
+    })
     const delays = res.data.delays || {}
     targetNodes.forEach(p => {
       if (delays[p.name] !== undefined) {
@@ -5501,7 +5536,11 @@ const handleTestSingleProfileNodeDelay = async (node) => {
   if (!node) return
   node.delay = 0
   try {
-    const res = await api.testNodesDelay({ nodes: [node], test_url: activeTestUrl.value })
+    const res = await api.testNodesDelay({
+      nodes: [node],
+      test_url: activeTestUrl.value,
+      profile_name: editorProfileName.value || currentProfile.value
+    })
     const delays = res.data.delays || {}
     if (delays[node.name] !== undefined) {
       node.delay = delays[node.name]
