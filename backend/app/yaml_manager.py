@@ -461,8 +461,10 @@ class YamlManager:
         updated_count = 0
         skipped_count = 0
         imported_node_names = []
+        normal_node_names = []
+        landing_node_names = []
 
-        # 2. 注入节点到 proxies 列表
+        # 2. 注入节点到 proxies 列表（区分普通节点与带 dialer-proxy 的链式落地节点）
         for node in nodes_to_import:
             if not isinstance(node, dict) or "name" not in node:
                 continue
@@ -470,6 +472,13 @@ class YamlManager:
             node_name = cls.strip_subscription_user_info(str(node["name"]))
             node["name"] = node_name
             imported_node_names.append(node_name)
+
+            is_landing = bool(node.get("dialer-proxy") and str(node.get("dialer-proxy")).strip())
+            if is_landing:
+                landing_node_names.append(node_name)
+            else:
+                normal_node_names.append(node_name)
+
             node_ident = cls.get_node_identity(node)
 
             # 优先根据不变的特征标识匹配，其次根据名称匹配
@@ -493,50 +502,121 @@ class YamlManager:
                 existing_names_map[node_name] = new_idx
                 added_count += 1
 
-        # 3. 更新目标策略组 proxy-groups
-        groups_updated = []
-        if "proxy-groups" in data and isinstance(data["proxy-groups"], list):
-            target_set = set(target_group_names)
-            for group in data["proxy-groups"]:
-                if isinstance(group, dict):
-                    # 顺便保证测速接口为国内直连接口（如果是 gstatic 或空）
-                    g_type = str(group.get("type", "")).lower()
-                    if g_type in ["url-test", "fallback", "load-balance"]:
-                        cur_u = str(group.get("url", ""))
-                        if not cur_u or "gstatic.com" in cur_u:
-                            group["url"] = DEFAULT_TEST_URL
+        # 3. 先处理悬空 dialer-proxy（如将 🚀 节点选择 重映射到 ♻️ 自动选择），以便识别受保护的中转组
+        if "proxy-groups" not in data or not isinstance(data["proxy-groups"], list):
+            data["proxy-groups"] = []
 
-                    if str(group.get("name")) in target_set:
-                        if "proxies" not in group or group["proxies"] is None:
-                            group["proxies"] = []
-                        
-                        group_proxies = group["proxies"]
-                        existing_in_group = set(str(x) for x in group_proxies)
-                        
-                        # 追加选中的节点名（自动去重）
-                        for n_name in imported_node_names:
-                            if n_name not in existing_in_group:
-                                group_proxies.append(n_name)
-                                existing_in_group.add(n_name)
-                        
-                        groups_updated.append(str(group.get("name")))
-
-        # 4. 清理指向不存在策略组/节点的悬空 dialer-proxy，防止 OpenClash / Mihomo 启动报错
         cls.sanitize_dangling_dialer_proxies(
             data.get("proxies") or [],
             data.get("proxy-groups") or []
         )
 
-        # 5. 确保母本开启真实延迟测试 (Unified Delay) 与 TCP 并发连接
+        # 收集所有落地节点引用的 dialer-proxy 中转组名（绝不能把落地节点或 🏠 住宅落地 塞回中转组，防止死循环）
+        relay_group_names = set()
+        landing_name_set = set(landing_node_names)
+        for p in existing_proxies:
+            if isinstance(p, dict) and str(p.get("name", "")) in landing_name_set:
+                dp = str(p.get("dialer-proxy") or "").strip()
+                if dp:
+                    relay_group_names.add(dp)
+
+        # 4. 若本次导入包含链式落地节点：自动创建或复用「🏠 住宅落地」分组收纳落地节点
+        landing_group_name = None
+        if landing_node_names:
+            def _norm_grp(s: str) -> str:
+                return re.sub(r"[^\w\u4e00-\u9fff]+", "", str(s or "")).strip().lower()
+
+            landing_group = None
+            for g in data["proxy-groups"]:
+                if isinstance(g, dict) and _norm_grp(g.get("name", "")) in ("住宅落地", "落地选择", "落地节点"):
+                    landing_group = g
+                    landing_group_name = str(g.get("name"))
+                    break
+
+            if landing_group is None:
+                landing_group_name = "🏠 住宅落地"
+                landing_group = {
+                    "name": landing_group_name,
+                    "type": "select",
+                    "proxies": []
+                }
+                # 优先插在自动选择/节点选择之后，方便在面板顶部一眼看到
+                insert_pos = len(data["proxy-groups"])
+                for idx_g, g in enumerate(data["proxy-groups"]):
+                    if isinstance(g, dict) and _norm_grp(g.get("name", "")) in ("自动选择", "节点选择"):
+                        insert_pos = idx_g + 1
+                data["proxy-groups"].insert(insert_pos, landing_group)
+
+            if "proxies" not in landing_group or landing_group["proxies"] is None:
+                landing_group["proxies"] = []
+            existing_in_landing = set(str(x) for x in landing_group["proxies"])
+            for ln in landing_node_names:
+                if ln not in existing_in_landing:
+                    landing_group["proxies"].append(ln)
+                    existing_in_landing.add(ln)
+
+        # 5. 更新目标策略组 proxy-groups
+        groups_updated = []
+        if landing_group_name:
+            groups_updated.append(landing_group_name)
+
+        target_set = set(target_group_names)
+        for group in data["proxy-groups"]:
+            if not isinstance(group, dict):
+                continue
+
+            g_name = str(group.get("name", ""))
+            g_type = str(group.get("type", "")).lower()
+
+            # 顺便保证测速接口为国内直连接口（如果是 gstatic 或空）
+            if g_type in ["url-test", "fallback", "load-balance"]:
+                cur_u = str(group.get("url", ""))
+                if not cur_u or "gstatic.com" in cur_u:
+                    group["url"] = DEFAULT_TEST_URL
+
+            if g_name not in target_set:
+                continue
+
+            if "proxies" not in group or group["proxies"] is None:
+                group["proxies"] = []
+
+            group_proxies = group["proxies"]
+            existing_in_group = set(str(x) for x in group_proxies)
+            changed = False
+
+            # 普通节点：直接加入所选策略组
+            for n_name in normal_node_names:
+                if n_name not in existing_in_group:
+                    group_proxies.append(n_name)
+                    existing_in_group.add(n_name)
+                    changed = True
+
+            # 链式落地节点：不把单个落地节点塞进各分流组，而是把「🏠 住宅落地」追加到各 select 分流组末尾
+            # 同时自动跳过 url-test/fallback/中转组（如 ♻️ 自动选择）与 🏠 住宅落地 自身，彻底杜绝自循环
+            if (
+                landing_group_name
+                and g_name != landing_group_name
+                and g_name not in relay_group_names
+                and g_type not in ("url-test", "fallback", "load-balance")
+            ):
+                if landing_group_name not in existing_in_group:
+                    group_proxies.append(landing_group_name)
+                    existing_in_group.add(landing_group_name)
+                    changed = True
+
+            if changed and g_name not in groups_updated:
+                groups_updated.append(g_name)
+
+        # 6. 确保母本开启真实延迟测试 (Unified Delay) 与 TCP 并发连接
         if "unified-delay" not in data:
             data["unified-delay"] = True
         if "tcp-concurrent" not in data:
             data["tcp-concurrent"] = True
 
-        # 6. 执行自动备份
+        # 7. 执行自动备份
         backup_file = cls.create_backup(profile_name)
 
-        # 7. 无损写回文件
+        # 8. 无损写回文件
         with open(path, "w", encoding="utf-8") as f:
             yaml.dump(data, f)
 

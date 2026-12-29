@@ -596,12 +596,7 @@
         </div>
 
         <div v-if="selectedRoleSummary.landing > 0" class="drawer-landing-tip">
-          <template v-if="selectedRoleSummary.front > 0">
-            提示：当前同时勾选了 <strong>{{ selectedRoleSummary.front }} 个前置节点</strong> 与 <strong>{{ selectedRoleSummary.landing }} 个落地节点</strong>。建议先在列表顶部切换「前置节点 / 落地节点」分别导入到不同策略组（如前置进 <code>♻️ 自动选择</code>，落地进 <code>🏠 住宅落地</code>）。
-          </template>
-          <template v-else>
-            链式落地节点导入时会自动将 <code>dialer-proxy</code> 映射到母本的 <code>♻️ 自动选择</code>（url-test 中转组），建议勾选导入到 <code>🏠 住宅落地</code> 或具体应用分流组，勿勾选 <code>♻️ 自动选择</code>。
-          </template>
+          导入链式落地节点时，系统将自动创建/复用 <code>🏠 住宅落地</code> 分组收纳这些节点，自动把 <code>dialer-proxy</code> 映射到 <code>♻️ 自动选择</code>，并将 <code>🏠 住宅落地</code> 追加到下方勾选的各分流组<strong>末尾</strong>（自动跳过 <code>♻️ 自动选择</code> 等测速中转组，避免死循环）。
         </div>
 
         <div class="drawer-form-section">
