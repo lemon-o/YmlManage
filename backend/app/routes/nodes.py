@@ -178,7 +178,7 @@ async def fetch_nodes_stream(req: FetchNodesRequest):
                 await test_and_filter_nodes_session(
                     raw_nodes,
                     test_url=active_test_url,
-                    concurrency=25,
+                    concurrency=10,
                     timeout=3.5,
                     filter_dead=False,
                     on_progress=on_delay_progress
@@ -323,7 +323,7 @@ async def fetch_nodes_from_subscription(req: FetchNodesRequest):
     await test_and_filter_nodes_session(
         raw_nodes,
         test_url=active_test_url,
-        concurrency=25,
+        concurrency=10,
         timeout=3.5,
         filter_dead=False
     )
@@ -459,7 +459,7 @@ async def test_nodes_delay_endpoint(req: TestNodesDelayRequest):
     results = await test_and_filter_nodes_session(
         req.nodes,
         test_url=active_test_url,
-        concurrency=25,
+        concurrency=10,
         timeout=req.timeout or 3.5,
         filter_dead=False  # 不过滤，全部返回以便显示延迟或超时
     )
@@ -577,7 +577,7 @@ async def probe_nodes_countries_endpoint(req: ProbeCountriesRequest):
     await probe_nodes_real_countries(
         probe_items,
         timeout=req.timeout or 2.5,
-        geo_workers=20
+        geo_workers=10
     )
 
     results = {}

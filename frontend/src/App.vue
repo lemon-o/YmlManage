@@ -112,7 +112,7 @@
   </div>
 
   <!-- 2. 主系统界面 (本地免密环境 或 Docker环境已认证) -->
-  <div v-else class="xui-app-container">
+  <div v-else class="xui-app-container" :class="{ 'has-mobile-sticky-bar': hasFetched && selectedNodeIds.length > 0 }">
     <!-- 顶部导航栏 (已删除左上角 3X 徽标，呼吸感拉开) -->
     <header class="xui-top-header">
       <!-- 局域网访问地址胶囊 (在最顶部，支持一键点击复制) -->
@@ -123,7 +123,7 @@
         :title="'点击复制局域网访问地址: ' + systemInfo.lan_url"
       >
         <span class="lan-live-dot"></span>
-        <span class="lan-text">局域网: {{ systemInfo.lan_ip }}:{{ systemInfo.port }}</span>
+        <span class="lan-text"><span class="desktop-only-inline">局域网: </span>{{ systemInfo.lan_ip }}:{{ systemInfo.port }}</span>
       </div>
 
       <div class="header-brand-section">
@@ -134,6 +134,7 @@
         </div>
 
         <div class="profile-select-inline">
+          <span class="mobile-profile-dot"></span>
           <span class="inline-label">切换母本:</span>
           <el-select
             v-model="currentProfile"
@@ -185,14 +186,26 @@
     <!-- 主工作区 (间距充裕，告别上下拥挤) -->
     <main class="xui-main-content">
       <!-- 订阅提取控制面板 (3X-UI 宽屏舒展卡片) -->
-      <section class="xui-card-panel">
+      <section class="xui-card-panel fetch-control-panel">
         <div class="panel-head-bar">
-          <div class="panel-head-title-flex">
-            <span class="panel-head-title">提取外部订阅节点并进行 URL Test 延迟测试</span>
+          <div class="panel-head-title-flex fetch-head-title-row">
+            <span class="panel-head-title">
+              <span class="desktop-only-inline">提取外部订阅节点并进行 URL Test 延迟测试</span>
+              <span class="mobile-only-inline">订阅提取与测速</span>
+            </span>
+            <button
+              type="button"
+              class="mobile-fetch-opt-toggle"
+              :class="{ active: mobileFetchSettingsOpen }"
+              @click="mobileFetchSettingsOpen = !mobileFetchSettingsOpen"
+            >
+              <el-icon :size="13"><Setting /></el-icon>
+              <span>测速接口</span>
+            </button>
           </div>
 
-          <div class="panel-head-right">
-            <div class="test-url-selector-wrap">
+          <div class="panel-head-right" :class="{ 'has-mobile-settings-open': mobileFetchSettingsOpen }">
+            <div class="test-url-selector-wrap" :class="{ 'mobile-collapsed': !mobileFetchSettingsOpen }">
               <span class="quick-src-label">URL Test 接口:</span>
               <el-select
                 v-model="activeTestUrl"
@@ -278,6 +291,37 @@
         </div>
       </section>
 
+      <!-- 手机端轻量状态概览条 (替代隐藏的4张指标卡片，零拥挤) -->
+      <div class="mobile-quick-stats-bar">
+        <button
+          type="button"
+          class="mqs-chip mqs-chip-profile"
+          @click="handleOpenCurrentProfileGroups"
+        >
+          <el-icon :size="13" color="#58a6ff"><Files /></el-icon>
+          <span>策略组 <strong>{{ currentGroups.length }}</strong> · 节点 {{ currentProxyCount }}</span>
+        </button>
+
+        <template v-if="hasFetched && totalRawCount > 0">
+          <button
+            type="button"
+            class="mqs-chip"
+            :class="{ 'mqs-active-green': activeNodePoolFilter === 'available' }"
+            @click="activeNodePoolFilter = 'available'"
+          >
+            <span>可用 <strong>{{ aliveNodesCount }}</strong></span>
+          </button>
+          <button
+            type="button"
+            class="mqs-chip"
+            :class="{ 'mqs-active': activeNodePoolFilter === 'all' }"
+            @click="activeNodePoolFilter = 'all'"
+          >
+            <span>全部 <strong>{{ totalRawCount }}</strong></span>
+          </button>
+        </template>
+      </div>
+
       <!-- 整体左右布局：左侧四张指标卡片，右侧【有效节点卡片池】 -->
       <div class="xui-workspace-split" :class="{ 'is-empty-nodes': !hasFetched || filteredNodes.length === 0 }">
         <!-- 左侧：四张指标卡片 -->
@@ -344,7 +388,7 @@
         <!-- 右侧：【有效节点卡片池】 (或初始空白引导) -->
         <div class="xui-pool-main" :class="{ 'is-empty-nodes': !hasFetched || filteredNodes.length === 0 }">
       <!-- 节点卡片池 (优雅沉稳的选中配色，完美融入主题) -->
-      <section class="xui-card-panel" v-if="hasFetched">
+      <section class="xui-card-panel node-pool-panel" v-if="hasFetched">
         <div class="panel-head-bar">
           <div class="panel-head-title-flex">
             <span>{{ activeNodePoolFilter === 'all' ? '原始节点' : '有效节点' }}</span>
@@ -374,7 +418,7 @@
 
           <div class="panel-head-actions">
             <!-- 排序切换按钮组 (延迟优先 / 默认顺序) -->
-            <div class="xui-mini-btn-group">
+            <div class="xui-mini-btn-group pool-sort-group">
               <button
                 class="m-btn"
                 :class="{ 'm-btn-active': sortMode === 'delay' }"
@@ -394,6 +438,7 @@
               placeholder="搜索节点或协议..."
               size="small"
               clearable
+              class="pool-search-input"
               style="width: 210px;"
             >
               <template #prefix>
@@ -401,14 +446,14 @@
               </template>
             </el-input>
 
-            <div class="xui-mini-btn-group">
+            <div class="xui-mini-btn-group pool-select-group">
               <button class="m-btn" @click="selectAll">全选</button>
               <button class="m-btn" @click="selectNone">取消</button>
               <button class="m-btn m-btn-highlight" @click="selectOnlyNew">仅选新节点</button>
             </div>
 
             <button
-              class="xui-primary-btn"
+              class="xui-primary-btn desktop-import-btn"
               :disabled="selectedNodeIds.length === 0"
               @click="openImportDrawer"
             >
@@ -543,12 +588,15 @@
                   >
                     未测出
                   </span>
-                  <!-- URL Test 真实延迟标记 (NekoBox 同款) -->
+                  <!-- URL Test 真实延迟标记 (NekoBox 同款，点击可单节点重测) -->
                   <span
-                    class="node-delay-pill"
-                    :class="getDelayClass(node.delay)"
+                    class="node-delay-pill clickable-delay"
+                    :class="node.testing_delay ? 'delay-testing' : getDelayClass(node.delay)"
+                    :title="node.testing_delay ? '正在重测真实延迟...' : (node.delay > 0 ? `${node.delay} ms (点击重新测速)` : '点击重新测试该节点延迟')"
+                    @click.stop="handleTestSingleFetchedNodeDelay(node)"
                   >
-                    {{ (node.is_filtered && node.filter_reason) ? node.filter_reason : (node.delay > 0 ? `${node.delay} ms` : '超时') }}
+                    <el-icon v-if="node.testing_delay" class="is-loading" style="margin-right: 2px;"><Loading /></el-icon>
+                    {{ node.testing_delay ? '测速中' : ((node.is_filtered && node.filter_reason) ? node.filter_reason : (node.delay > 0 ? `${node.delay} ms` : '超时')) }}
                   </span>
                 </div>
               </div>
@@ -2369,6 +2417,18 @@
         </button>
       </template>
     </el-dialog>
+
+    <!-- 手机端底部吸底导入操作栏 -->
+    <div v-if="hasFetched && selectedNodeIds.length > 0" class="mobile-sticky-import-bar">
+      <div class="msi-left">
+        <span class="msi-count">已选 <strong>{{ selectedNodeIds.length }}</strong> 个节点</span>
+        <button type="button" class="msi-clear-btn" @click="selectNone">取消</button>
+      </div>
+      <button type="button" class="xui-primary-btn msi-import-btn" @click="openImportDrawer">
+        <el-icon><Upload /></el-icon>
+        <span>导入所选</span>
+      </button>
+    </div>
     </div>
 </template>
 
@@ -2380,7 +2440,7 @@ import {
   Upload, Check, Plus, UploadFilled,
   DocumentCopy, Connection, Files, CircleCheck, CircleClose, Loading, Link,
   Close, Delete, Edit, Lock, Key, Odometer, Location,
-  FullScreen, Aim
+  FullScreen, Aim, Setting
 } from '@element-plus/icons-vue'
 import * as api from './api'
 import { getNodeLocation, formatNodeNameWithFlag, getNodeIdentityKey, stripSubscriptionUserInfo, correctNodeNameToRealCountry } from './utils/location'
@@ -2398,6 +2458,9 @@ const initPasswordForm = ref({ password: '', confirm_password: '' })
 const loginPassword = ref('')
 const authErrorMessage = ref('')
 const submittingAuth = ref(false)
+
+// 手机端：测速接口折叠开关
+const mobileFetchSettingsOpen = ref(false)
 
 // 修改密码弹窗状态
 const changePasswordDialogVisible = ref(false)
@@ -4779,6 +4842,37 @@ const getDelayClass = (delay) => {
   return 'delay-slow'
 }
 
+const handleTestSingleFetchedNodeDelay = async (node) => {
+  if (!node || node.testing_delay) return
+  node.testing_delay = true
+  try {
+    const payload = { ...(node.raw || node), name: node.name }
+    const res = await api.testNodesDelay({
+      nodes: [payload],
+      test_url: activeTestUrl.value
+    })
+    const delays = res.data.delays || {}
+    const newDelay = delays[node.name] !== undefined ? delays[node.name] : -1
+    node.delay = newDelay
+    if (node.raw) {
+      node.raw.delay = newDelay
+    }
+    if (newDelay > 0) {
+      node.is_filtered = false
+      node.filter_reason = ''
+      ElMessage.success(`「${node.name}」延迟: ${newDelay} ms`)
+    } else {
+      node.is_filtered = true
+      node.filter_reason = '超时'
+      ElMessage.warning(`「${node.name}」连接超时`)
+    }
+  } catch (err) {
+    ElMessage.error('重新测速失败: ' + (err.response?.data?.detail || err.message))
+  } finally {
+    node.testing_delay = false
+  }
+}
+
 const openImportDrawer = () => {
   if (selectedNodeIds.value.length === 0) {
     ElMessage.warning('请先点击卡片勾选要导入的节点')
@@ -7157,12 +7251,37 @@ const handleDeleteSource = async (id) => {
 }
 
 
+/* 桌面端默认隐藏手机端专属元素 */
+.mobile-only-inline,
+.mobile-profile-dot,
+.mobile-fetch-opt-toggle,
+.mobile-quick-stats-bar,
+.mobile-sticky-import-bar {
+  display: none;
+}
+
+.desktop-only-inline {
+  display: inline;
+}
+
 /* ================= 移动端 / 手机端 UI 适配规范 (Scoped) ================= */
 @media (max-width: 768px) {
+  .desktop-only-inline {
+    display: none !important;
+  }
+
+  .mobile-only-inline {
+    display: inline !important;
+  }
+
   .xui-app-container {
     overflow-x: hidden !important;
     width: 100% !important;
     max-width: 100vw !important;
+  }
+
+  .xui-app-container.has-mobile-sticky-bar {
+    padding-bottom: 76px !important;
   }
 
   .desktop-only-table {
@@ -7175,46 +7294,40 @@ const handleDeleteSource = async (id) => {
 
   /* 弹窗中的 tabs 在手机端紧凑展示，减少左右箭头占位 */
   .xui-custom-tabs .el-tabs__item {
-    padding: 0 8px !important;
-    font-size: 12.5px !important;
+    padding: 0 10px !important;
+    font-size: 13px !important;
   }
 
   .xui-custom-tabs .el-tabs__header {
     margin-bottom: 12px !important;
   }
 
-  /* 顶部导航栏自适应堆叠 */
+  /* 顶部导航栏：精简为2行且取消吸顶遮挡，大幅释放首屏空间 */
   .xui-top-header {
+    position: static !important;
     height: auto !important;
-    min-height: 54px;
-    padding: 10px 14px !important;
-    flex-direction: column !important;
-    align-items: stretch !important;
+    min-height: 0 !important;
+    padding: 12px 14px !important;
+    display: flex !important;
+    flex-direction: row !important;
+    flex-wrap: wrap !important;
+    align-items: center !important;
     gap: 10px !important;
-  }
-
-  .lan-pill-btn {
-    order: -1 !important;
-    width: 100% !important;
-    justify-content: center !important;
-    box-sizing: border-box !important;
-    margin: 0 !important;
   }
 
   .header-brand-section {
     order: 1 !important;
-    flex-direction: column !important;
-    align-items: stretch !important;
-    gap: 8px !important;
-    width: 100% !important;
+    flex: 1 1 0 !important;
+    min-width: 0 !important;
+    width: auto !important;
+    flex-direction: row !important;
+    align-items: center !important;
+    gap: 0 !important;
   }
 
+  /* 隐藏与下拉框重复的"母本已载入"胶囊，消除冗余 */
   .status-pill-3x {
-    width: 100% !important;
-    box-sizing: border-box !important;
-    justify-content: center !important;
-    font-size: 12px !important;
-    padding: 4px 10px !important;
+    display: none !important;
   }
 
   .profile-select-inline {
@@ -7224,25 +7337,48 @@ const handleDeleteSource = async (id) => {
     gap: 8px !important;
   }
 
+  .mobile-profile-dot {
+    display: inline-block !important;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background-color: #3fb950;
+    box-shadow: 0 0 8px rgba(63, 185, 80, 0.75);
+    flex-shrink: 0;
+  }
+
   .profile-select-inline .inline-label {
-    white-space: nowrap !important;
-    font-size: 12px !important;
+    display: none !important;
   }
 
   .profile-select-inline .el-select {
     flex: 1 !important;
+    min-width: 0 !important;
     width: auto !important;
   }
 
-  .header-action-section {
+  .lan-pill-btn {
     order: 2 !important;
+    width: auto !important;
+    flex-shrink: 0 !important;
+    justify-content: center !important;
+    box-sizing: border-box !important;
+    margin: 0 !important;
+    padding: 5px 9px !important;
+    height: 32px !important;
+    border-radius: 8px !important;
+  }
+
+  .header-action-section {
+    order: 3 !important;
+    flex: 1 0 100% !important;
     width: 100% !important;
     display: flex !important;
     flex-direction: column !important;
-    gap: 8px !important;
+    gap: 0 !important;
   }
 
-  /* 顶部操作按钮保持单行水平排布 */
+  /* 顶部操作按钮保持单行清爽均分 */
   .header-nav-btns-row {
     width: 100% !important;
     display: flex !important;
@@ -7263,20 +7399,90 @@ const handleDeleteSource = async (id) => {
     flex: 1 1 0 !important;
     min-width: fit-content !important;
     justify-content: center !important;
-    padding: 8px 6px !important;
-    font-size: 12px !important;
+    padding: 0 8px !important;
+    font-size: 12.5px !important;
     white-space: nowrap !important;
     box-sizing: border-box !important;
-    height: 38px !important;
+    height: 36px !important;
+    border-radius: 8px !important;
+    background: #282b34 !important;
+    border-color: #343946 !important;
   }
 
-  /* 主工作区内边距微调 */
+  /* 主工作区内边距与呼吸感 */
   .xui-main-content {
-    padding: 12px 10px !important;
+    padding: 14px 12px 24px !important;
     gap: 14px !important;
   }
 
-  /* 工作区分割与指标栏 (手机端无需展示4张指标卡片) */
+  .xui-card-panel {
+    border-radius: 12px !important;
+  }
+
+  /* 手机端轻量状态概览条 */
+  .mobile-quick-stats-bar {
+    display: flex !important;
+    align-items: center;
+    gap: 8px;
+    overflow-x: auto;
+    flex-wrap: nowrap;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    padding: 2px 0;
+  }
+
+  .mobile-quick-stats-bar::-webkit-scrollbar {
+    display: none;
+  }
+
+  .mqs-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 32px;
+    padding: 0 12px;
+    border-radius: 16px;
+    background: #23252b;
+    border: 1px solid #2e323c;
+    color: #94a3b8;
+    font-size: 12px;
+    white-space: nowrap;
+    flex-shrink: 0;
+    cursor: pointer;
+    transition: all 0.15s ease;
+  }
+
+  .mqs-chip strong {
+    color: #f0f6fc;
+    font-weight: 600;
+  }
+
+  .mqs-chip.mqs-chip-profile {
+    color: #cbd5e1;
+    border-color: #333b4d;
+  }
+
+  .mqs-chip.mqs-active-green {
+    background: rgba(63, 185, 80, 0.12);
+    border-color: rgba(63, 185, 80, 0.45);
+    color: #4ade80;
+  }
+
+  .mqs-chip.mqs-active-green strong {
+    color: #4ade80;
+  }
+
+  .mqs-chip.mqs-active {
+    background: rgba(88, 166, 255, 0.14);
+    border-color: rgba(88, 166, 255, 0.45);
+    color: #79c0ff;
+  }
+
+  .mqs-chip.mqs-active strong {
+    color: #79c0ff;
+  }
+
+  /* 工作区分割与指标栏 (手机端由上方轻量概览条替代4张指标卡片) */
   .xui-workspace-split {
     display: block !important;
   }
@@ -7293,6 +7499,37 @@ const handleDeleteSource = async (id) => {
     gap: 10px !important;
   }
 
+  .fetch-head-title-row {
+    width: 100% !important;
+    display: flex !important;
+    align-items: center !important;
+    justify-content: space-between !important;
+    flex-wrap: nowrap !important;
+    gap: 8px !important;
+  }
+
+  .mobile-fetch-opt-toggle {
+    display: inline-flex !important;
+    align-items: center;
+    gap: 4px;
+    height: 28px;
+    padding: 0 10px;
+    border-radius: 14px;
+    background: #1d2028;
+    border: 1px solid #323642;
+    color: #94a3b8;
+    font-size: 12px;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: all 0.15s ease;
+  }
+
+  .mobile-fetch-opt-toggle.active {
+    background: rgba(37, 99, 235, 0.16);
+    border-color: rgba(59, 130, 246, 0.5);
+    color: #60a5fa;
+  }
+
   .panel-head-title-flex {
     flex-wrap: wrap !important;
     gap: 6px !important;
@@ -7305,22 +7542,34 @@ const handleDeleteSource = async (id) => {
     gap: 8px !important;
   }
 
+  .panel-head-right:not(.has-mobile-settings-open):not(:has(.quick-source-wrap)) {
+    display: none !important;
+  }
+
+  .test-url-selector-wrap.mobile-collapsed {
+    display: none !important;
+  }
+
   .test-url-selector-wrap,
   .quick-source-wrap {
     width: 100% !important;
     display: flex !important;
     align-items: center !important;
     justify-content: space-between !important;
-    gap: 10px !important;
+    gap: 8px !important;
   }
 
-  .test-url-selector-wrap .quick-src-label,
-  .quick-source-wrap .quick-src-label {
-    min-width: 90px !important;
+  .test-url-selector-wrap .quick-src-label {
+    min-width: 78px !important;
     white-space: nowrap !important;
     flex-shrink: 0 !important;
-    font-size: 13px !important;
+    font-size: 12px !important;
     color: #8b949e !important;
+    margin-right: 0 !important;
+  }
+
+  .quick-source-wrap .quick-src-label {
+    display: none !important;
   }
 
   .test-url-selector-wrap .el-select,
@@ -7338,12 +7587,12 @@ const handleDeleteSource = async (id) => {
   }
 
   .panel-inner-body {
-    padding: 14px 12px !important;
+    padding: 14px !important;
   }
 
   .fetch-action-bar {
     flex-direction: column !important;
-    gap: 8px !important;
+    gap: 10px !important;
   }
 
   .fetch-input-group {
@@ -7364,39 +7613,44 @@ const handleDeleteSource = async (id) => {
   }
 
   .fetch-input-field .el-input__wrapper {
-    height: 38px !important;
+    height: 40px !important;
+    border-radius: 8px !important;
   }
 
   .fetch-paste-btn {
-    width: 38px !important;
-    min-width: 38px !important;
-    height: 38px !important;
+    width: 40px !important;
+    min-width: 40px !important;
+    height: 40px !important;
     padding: 0 !important;
     display: inline-flex !important;
     align-items: center !important;
     justify-content: center !important;
     flex-shrink: 0 !important;
-    background: transparent !important;
-    border: none !important;
+    background: #2a2d36 !important;
+    border: 1px solid #353945 !important;
+    border-radius: 8px !important;
     box-shadow: none !important;
-    color: #8b949e !important;
+    color: #cbd5e1 !important;
   }
 
   .fetch-paste-btn .el-icon {
-    font-size: 20px !important;
+    font-size: 18px !important;
     margin: 0 !important;
   }
 
   .fetch-paste-btn:hover,
   .fetch-paste-btn:active {
     color: #58a6ff !important;
-    background: rgba(88, 166, 255, 0.12) !important;
+    border-color: #3b82f6 !important;
+    background: rgba(88, 166, 255, 0.14) !important;
   }
 
   .fetch-submit-btn {
     width: 100% !important;
     justify-content: center !important;
-    height: 38px !important;
+    height: 42px !important;
+    border-radius: 8px !important;
+    font-size: 14px !important;
   }
 
   .panel-note-line {
@@ -7417,33 +7671,55 @@ const handleDeleteSource = async (id) => {
     flex-shrink: 0 !important;
   }
 
-  /* 节点池操作与过滤 */
-  .panel-head-actions {
-    flex-direction: column !important;
-    align-items: stretch !important;
+  /* 节点池操作栏：精简为搜索行 + 排序/勾选同行，导入按钮移至底部吸底栏 */
+  .node-pool-panel .panel-head-actions {
+    display: flex !important;
+    flex-direction: row !important;
+    flex-wrap: wrap !important;
+    align-items: center !important;
     gap: 8px !important;
     width: 100% !important;
   }
 
-  .panel-head-actions .el-input {
+  .node-pool-panel .pool-search-input {
+    order: 1 !important;
+    flex: 1 0 100% !important;
     width: 100% !important;
   }
 
-  .xui-mini-btn-group {
+  .node-pool-panel .pool-sort-group {
+    order: 2 !important;
+    flex: 0 0 auto !important;
+    width: auto !important;
+  }
+
+  .node-pool-panel .pool-select-group {
+    order: 3 !important;
+    flex: 1 1 auto !important;
+    width: auto !important;
+  }
+
+  .node-pool-panel .desktop-import-btn {
+    display: none !important;
+  }
+
+  .node-pool-panel .role-filter-group {
+    margin-left: 0 !important;
     width: 100% !important;
+    margin-top: 4px !important;
+  }
+
+  .xui-mini-btn-group {
     display: flex !important;
+    border-radius: 7px !important;
   }
 
   .xui-mini-btn-group .m-btn {
     flex: 1 !important;
     text-align: center !important;
-    padding: 5px 4px !important;
-    font-size: 11px !important;
-  }
-
-  .panel-head-actions .xui-primary-btn {
-    width: 100% !important;
-    justify-content: center !important;
+    padding: 6px 6px !important;
+    font-size: 11.5px !important;
+    white-space: nowrap !important;
   }
 
   .protocol-tabs-group {
@@ -7460,18 +7736,123 @@ const handleDeleteSource = async (id) => {
     font-size: 12px !important;
   }
 
-  /* 节点卡片网格单列流动 */
+  /* 节点卡片网格单列流动，留白舒展且选中态清晰 */
   .xui-nodes-grid {
     grid-template-columns: 1fr !important;
     gap: 10px !important;
   }
 
   .xui-node-card {
-    padding: 12px 12px !important;
+    padding: 12px 14px !important;
+    border-radius: 10px !important;
+    min-height: 64px !important;
   }
 
-  .target-profile-select {
-    width: 130px !important;
+  .xui-node-card.card-selected {
+    border-color: rgba(59, 130, 246, 0.65) !important;
+    background-color: rgba(37, 99, 235, 0.09) !important;
+  }
+
+  /* 空白引导在手机端适当紧凑，避免占据整屏 */
+  .xui-empty-guide {
+    min-height: 220px !important;
+    padding: 28px 18px !important;
+    border-radius: 12px !important;
+  }
+
+  /* 手机端母本卡片按钮 2 行规整栅格排布 */
+  .pmi-actions-row {
+    display: grid !important;
+    grid-template-columns: repeat(6, 1fr) !important;
+    gap: 6px !important;
+  }
+
+  .pmi-actions-row > :nth-child(1),
+  .pmi-actions-row > :nth-child(2) {
+    grid-column: span 3 !important;
+  }
+
+  .pmi-actions-row > :nth-child(n+3) {
+    grid-column: span 2 !important;
+  }
+
+  .pmi-actions-row .pmi-btn {
+    width: 100% !important;
+    min-width: 0 !important;
+    height: 34px !important;
+    border-radius: 7px !important;
+  }
+
+  /* 远程上传弹窗顶部选择栏在手机端铺满 */
+  .remote-top-bar {
+    flex-direction: column !important;
+    align-items: stretch !important;
+    gap: 10px !important;
+    padding: 12px !important;
+  }
+
+  .remote-target-select-row,
+  .remote-preset-select-row {
+    width: 100% !important;
+  }
+
+  .target-profile-select,
+  .remote-preset-select {
+    flex: 1 !important;
+    width: auto !important;
+  }
+
+  /* 手机端底部吸底导入栏 */
+  .mobile-sticky-import-bar {
+    display: flex !important;
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 120;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 14px calc(10px + env(safe-area-inset-bottom, 0px));
+    background: rgba(24, 26, 32, 0.94);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    border-top: 1px solid #303543;
+    box-shadow: 0 -4px 20px rgba(0, 0, 0, 0.45);
+  }
+
+  .msi-left {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .msi-count {
+    font-size: 13px;
+    color: #cbd5e1;
+  }
+
+  .msi-count strong {
+    color: #60a5fa;
+    font-size: 15px;
+    margin: 0 2px;
+  }
+
+  .msi-clear-btn {
+    background: transparent;
+    border: 1px solid #353a47;
+    color: #94a3b8;
+    font-size: 12px;
+    padding: 4px 10px;
+    border-radius: 6px;
+    cursor: pointer;
+  }
+
+  .msi-import-btn {
+    height: 38px !important;
+    padding: 0 18px !important;
+    border-radius: 8px !important;
+    font-size: 13.5px !important;
   }
 }
 
@@ -7481,7 +7862,7 @@ const handleDeleteSource = async (id) => {
   }
 
   .header-nav-btns-row .xui-nav-btn {
-    padding: 7px 4px !important;
+    padding: 0 6px !important;
     font-size: 11.5px !important;
     gap: 4px !important;
   }
@@ -8740,6 +9121,18 @@ const handleDeleteSource = async (id) => {
   white-space: nowrap;
 }
 
+.node-delay-pill.clickable-delay {
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  transition: filter 0.15s ease, transform 0.15s ease;
+}
+
+.node-delay-pill.clickable-delay:hover {
+  filter: brightness(1.18);
+  transform: translateY(-0.5px);
+}
+
 .node-probe-failed-pill {
   font-size: 10px;
   font-weight: 500;
@@ -9711,14 +10104,46 @@ const handleDeleteSource = async (id) => {
 
 /* ================= 移动端 / 手机端 UI 适配规范 (Global Dialogs & Editor) ================= */
 @media (max-width: 768px) {
+  /* 国家/地区筛选页签 & 编辑器订阅源页签：改为单行横向滑动，告别多行堆叠杂乱 */
+  .country-filter-tabs-bar,
+  .editor-source-tabs-bar {
+    flex-wrap: nowrap !important;
+    overflow-x: auto !important;
+    -webkit-overflow-scrolling: touch !important;
+    scrollbar-width: none !important;
+    gap: 6px !important;
+    padding: 2px 0 6px !important;
+    margin-bottom: 10px !important;
+  }
+
+  .country-filter-tabs-bar::-webkit-scrollbar,
+  .editor-source-tabs-bar::-webkit-scrollbar {
+    display: none !important;
+  }
+
+  .country-pill-tab,
+  .source-pill-tab {
+    flex-shrink: 0 !important;
+    height: 30px !important;
+    padding: 0 11px !important;
+    font-size: 12px !important;
+    border-radius: 15px !important;
+  }
+
+  .country-probe-btn,
+  .country-fix-btn {
+    margin-left: 0 !important;
+    flex-shrink: 0 !important;
+  }
+
   /* 全局弹窗宽度自适应全屏微留白 */
   .el-dialog,
   .xui-custom-dialog,
   .fetch-progress-dialog,
   .remote-upload-dialog {
-    width: 95vw !important;
-    max-width: 95vw !important;
-    margin: 10px auto !important;
+    width: 94vw !important;
+    max-width: 94vw !important;
+    margin: 12px auto !important;
     border-radius: 12px !important;
   }
 
@@ -9727,7 +10152,9 @@ const handleDeleteSource = async (id) => {
     width: 100vw !important;
     max-width: 100vw !important;
     height: 100vh !important;
+    height: 100dvh !important;
     max-height: 100vh !important;
+    max-height: 100dvh !important;
     margin: 0 !important;
     top: 0 !important;
     border-radius: 0 !important;
@@ -9737,7 +10164,7 @@ const handleDeleteSource = async (id) => {
   }
 
   .xui-editor-dialog .el-dialog__header {
-    padding: 10px 12px !important;
+    padding: 12px 14px !important;
   }
 
   .xui-editor-dialog .xui-dialog-custom-header {
@@ -9745,17 +10172,17 @@ const handleDeleteSource = async (id) => {
   }
 
   .xui-editor-dialog .custom-dialog-title {
-    font-size: 14px !important;
-    max-width: 160px !important;
+    font-size: 14.5px !important;
+    max-width: 220px !important;
   }
 
+  /* 手机端母本编辑器本就是全屏，隐藏多余的全屏切换按钮 */
   .xui-editor-dialog .dialog-fullscreen-btn {
-    padding: 3px 8px !important;
-    font-size: 11px !important;
+    display: none !important;
   }
 
   .xui-editor-dialog .el-dialog__body {
-    padding: 6px 4px !important;
+    padding: 12px 12px !important;
     flex: 1 1 auto !important;
     max-height: none !important;
     overflow-y: auto !important;
@@ -9770,6 +10197,11 @@ const handleDeleteSource = async (id) => {
     flex-direction: column !important;
   }
 
+  .xui-editor-dialog .editor-tab-content-pane {
+    flex: 1 1 auto !important;
+    min-height: 0 !important;
+  }
+
   .xui-editor-dialog .editor-yaml-layout {
     flex: 1 1 auto !important;
     min-height: 0 !important;
@@ -9779,8 +10211,8 @@ const handleDeleteSource = async (id) => {
 
   .xui-editor-dialog .vscode-editor-window {
     flex: 1 1 auto !important;
-    height: calc(100vh - 170px) !important;
-    min-height: 380px !important;
+    height: calc(100dvh - 175px) !important;
+    min-height: 360px !important;
   }
 
   .xui-editor-dialog .yaml-toolbar-tip {
@@ -9788,11 +10220,11 @@ const handleDeleteSource = async (id) => {
   }
 
   .xui-editor-dialog .el-dialog__footer {
-    padding: 8px 12px !important;
+    padding: 10px 14px calc(10px + env(safe-area-inset-bottom, 0px)) !important;
   }
 
   .el-dialog__header {
-    padding: 12px 16px !important;
+    padding: 14px 16px !important;
   }
 
   .el-dialog__title {
@@ -9800,8 +10232,8 @@ const handleDeleteSource = async (id) => {
   }
 
   .el-dialog__body {
-    padding: 14px 14px !important;
-    max-height: 75vh !important;
+    padding: 14px 16px !important;
+    max-height: 76vh !important;
     overflow-y: auto !important;
   }
 
@@ -9846,14 +10278,14 @@ const handleDeleteSource = async (id) => {
   .editor-tab-btn {
     flex: 1 !important;
     justify-content: center !important;
-    padding: 6px 4px !important;
-    font-size: 11px !important;
+    padding: 8px 4px !important;
+    font-size: 12px !important;
     gap: 4px !important;
   }
 
   .tab-count-badge {
     font-size: 10px !important;
-    padding: 1px 4px !important;
+    padding: 1px 5px !important;
   }
 
   .editor-meta-pill-group {
@@ -9868,99 +10300,132 @@ const handleDeleteSource = async (id) => {
   }
 
   .editor-toolbar-left {
-    flex-direction: column !important;
-    align-items: stretch !important;
-    gap: 6px !important;
+    display: flex !important;
+    flex-direction: row !important;
+    flex-wrap: wrap !important;
+    align-items: center !important;
+    gap: 6px 10px !important;
   }
 
   .editor-toolbar-left .el-input {
+    flex: 1 0 100% !important;
     width: 100% !important;
   }
 
+  /* 编辑器工具栏右侧按钮改为单行并排，告别 3 个巨型按钮垂直堆叠 */
   .editor-toolbar-right {
     width: 100% !important;
+    display: flex !important;
+    flex-direction: row !important;
+    align-items: center !important;
+    gap: 8px !important;
+  }
+
+  .editor-toolbar-right > button,
+  .editor-toolbar-right > span {
+    flex: 1 1 0 !important;
   }
 
   .editor-toolbar-right button {
     width: 100% !important;
+    height: 34px !important;
     justify-content: center !important;
+    padding: 0 8px !important;
+    font-size: 12px !important;
+    white-space: nowrap !important;
   }
 
-  /* 策略组 Zashboard 手机端单列铺满 */
+  /* 策略组 Zashboard 手机端单列铺满，取消嵌套双滚动条 */
   .zashboard-groups-grid {
     grid-template-columns: 1fr !important;
     gap: 12px !important;
-    max-height: calc(85vh - 200px) !important;
-    padding-right: 2px !important;
+    max-height: none !important;
+    overflow: visible !important;
+    padding-right: 0 !important;
   }
 
   .z-group-card {
     height: auto !important;
-    min-height: 220px !important;
-    max-height: 380px !important;
+    min-height: 0 !important;
+    max-height: none !important;
+    border-radius: 10px !important;
+  }
+
+  /* 触摸屏隐藏拖拽句柄，减少视觉干扰 */
+  .z-card-drag-handle,
+  .z-drag-handle {
+    display: none !important;
   }
 
   .z-card-header {
     padding: 10px 12px !important;
     flex-wrap: wrap !important;
-    gap: 6px !important;
+    gap: 8px !important;
   }
 
   .z-header-left {
     flex: 1 1 100% !important;
     gap: 6px !important;
-    justify-content: space-between !important;
+    justify-content: flex-start !important;
   }
 
   .z-group-name {
-    max-width: 140px !important;
-    font-size: 13px !important;
+    max-width: 180px !important;
+    font-size: 13.5px !important;
+  }
+
+  .z-node-count-badge {
+    margin-left: auto !important;
   }
 
   .z-header-actions {
     width: 100% !important;
     justify-content: flex-end !important;
     gap: 6px !important;
-    margin-top: 4px !important;
+    margin-top: 0 !important;
+    padding-top: 6px !important;
+    border-top: 1px dashed rgba(255, 255, 255, 0.06) !important;
   }
 
   .z-action-btn {
-    padding: 4px 6px !important;
-    font-size: 11px !important;
+    padding: 5px 8px !important;
+    font-size: 11.5px !important;
   }
 
   .z-card-submeta {
-    padding: 5px 12px !important;
-    font-size: 10px !important;
+    padding: 6px 12px !important;
+    font-size: 11px !important;
     gap: 8px !important;
     flex-wrap: wrap !important;
   }
 
   .z-card-chips-container {
-    padding: 8px 10px !important;
+    padding: 10px 12px !important;
     gap: 6px !important;
-    max-height: 250px !important;
+    max-height: 240px !important;
   }
 
   .z-node-chip {
-    padding: 3px 6px !important;
-    font-size: 11px !important;
+    padding: 4px 8px !important;
+    font-size: 11.5px !important;
     max-width: 100% !important;
   }
 
   .z-chip-name {
-    max-width: 110px !important;
+    max-width: 180px !important;
   }
 
-  /* 节点列表网格手机端单列 */
+  /* 节点列表网格手机端单列，取消嵌套双滚动条 */
   .proxies-cards-grid {
     grid-template-columns: 1fr !important;
     gap: 10px !important;
-    max-height: calc(85vh - 200px) !important;
+    max-height: none !important;
+    overflow: visible !important;
   }
 
   .editor-node-card {
-    padding: 12px 12px !important;
+    padding: 12px 14px !important;
+    border-radius: 10px !important;
   }
 
   .editor-footer-flex {
@@ -9970,18 +10435,18 @@ const handleDeleteSource = async (id) => {
   }
 
   .footer-callout {
-    font-size: 11px !important;
-    text-align: center !important;
+    display: none !important;
   }
 
   .editor-footer-flex .footer-btns {
     display: flex !important;
-    gap: 8px !important;
+    gap: 10px !important;
     width: 100% !important;
   }
 
   .editor-footer-flex .footer-btns button {
     flex: 1 !important;
+    height: 38px !important;
     justify-content: center !important;
     margin-left: 0 !important;
   }
@@ -9990,7 +10455,7 @@ const handleDeleteSource = async (id) => {
   .add-nodes-toolbar {
     flex-direction: column !important;
     align-items: stretch !important;
-    gap: 6px !important;
+    gap: 8px !important;
   }
 
   .add-nodes-toolbar .el-input {
@@ -10000,7 +10465,7 @@ const handleDeleteSource = async (id) => {
   .quick-pick-btns {
     display: flex !important;
     flex-wrap: wrap !important;
-    gap: 4px !important;
+    gap: 6px !important;
   }
 
   .quick-pick-btns button {
@@ -10019,11 +10484,11 @@ const handleDeleteSource = async (id) => {
 
   /* 登录与初始化页面手机端 */
   .auth-fullscreen-container {
-    padding: 14px 10px !important;
+    padding: 16px 12px !important;
   }
 
   .auth-glass-card {
-    padding: 24px 16px !important;
+    padding: 24px 18px !important;
     border-radius: 14px !important;
   }
 
@@ -10032,12 +10497,12 @@ const handleDeleteSource = async (id) => {
   }
 
   .auth-desc {
-    font-size: 12px !important;
+    font-size: 12.5px !important;
   }
 
   .auth-submit-btn {
     height: 44px !important;
-    font-size: 13px !important;
+    font-size: 13.5px !important;
   }
 
   /* 表格在移动端优化 */

@@ -110,7 +110,7 @@ async def resolve_domains_via_doh(domains: List[str]) -> Dict[str, str]:
     async with httpx.AsyncClient(
         timeout=3.5,
         trust_env=False,
-        limits=httpx.Limits(max_connections=60, max_keepalive_connections=30)
+        limits=httpx.Limits(max_connections=20, max_keepalive_connections=10)
     ) as client:
         async def resolve_one(domain: str):
             # 优先使用阿里云 DoH (HTTP/2 over TLS 443)
@@ -415,11 +415,31 @@ class MihomoSession:
             with open(config_path, "w", encoding="utf-8") as f:
                 yaml.dump(config, f)
 
-            self.proc = subprocess.Popen(
-                [str(MIHOMO_PATH), "-f", config_path, "-d", self.temp_dir],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL
-            )
+            popen_kwargs: Dict[str, Any] = {
+                "stdout": subprocess.DEVNULL,
+                "stderr": subprocess.DEVNULL,
+            }
+            # 在 Linux / Docker (OpenWrt OpenClash host 模式) 下以 GID 65534 (nogroup) 启动 Mihomo，
+            # 命中 OpenClash iptables 规则 `owner GID match 65534 -> RETURN`，使测速流量 100% 绕过 OpenClash 直连出网，
+            # 避免测速套娃打瘫路由器或让大陆不可达节点经代理假通过（可通过环境变量 MIHOMO_BYPASS_GID=0 关闭）
+            if os.name != "nt" and hasattr(os, "geteuid") and os.geteuid() == 0:
+                bypass_gid_raw = os.environ.get("MIHOMO_BYPASS_GID", "65534").strip()
+                if bypass_gid_raw.isdigit() and int(bypass_gid_raw) > 0:
+                    popen_kwargs["group"] = int(bypass_gid_raw)
+                    popen_kwargs["extra_groups"] = []
+
+            try:
+                self.proc = subprocess.Popen(
+                    [str(MIHOMO_PATH), "-f", config_path, "-d", self.temp_dir],
+                    **popen_kwargs
+                )
+            except PermissionError:
+                popen_kwargs.pop("group", None)
+                popen_kwargs.pop("extra_groups", None)
+                self.proc = subprocess.Popen(
+                    [str(MIHOMO_PATH), "-f", config_path, "-d", self.temp_dir],
+                    **popen_kwargs
+                )
 
             # 等待核心就绪 (trust_env=False 免疫本机系统代理劫持 127.0.0.1)
             ready = False
@@ -446,7 +466,7 @@ class MihomoSession:
         self,
         test_url: str = DEFAULT_TEST_URL,
         timeout: float = 3.5,
-        concurrency: int = 25,
+        concurrency: int = 10,
         filter_dead: bool = True,
         on_progress: Optional[Any] = None
     ) -> List[Dict[str, Any]]:
@@ -784,7 +804,7 @@ session_manager = MihomoSession()
 async def test_and_filter_nodes(
     nodes: List[Dict[str, Any]],
     test_url: str = DEFAULT_TEST_URL,
-    concurrency: int = 25,
+    concurrency: int = 10,
     timeout: float = 3.5,
     filter_dead: bool = True,
     on_progress: Optional[Any] = None,
@@ -800,7 +820,7 @@ async def test_and_filter_nodes(
         return []
 
     if MIHOMO_PATH.exists():
-        started = await session_manager.start(nodes, geo_workers=20 if detect_country else 0)
+        started = await session_manager.start(nodes, geo_workers=10 if detect_country else 0)
         if started:
             try:
                 alive = await session_manager.test_delays(
@@ -838,7 +858,7 @@ async def test_and_filter_nodes(
 async def probe_nodes_real_countries(
     nodes: List[Dict[str, Any]],
     timeout: float = 2.5,
-    geo_workers: int = 20,
+    geo_workers: int = 10,
     on_progress: Optional[Any] = None
 ) -> List[Dict[str, Any]]:
     """
