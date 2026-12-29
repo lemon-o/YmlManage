@@ -521,16 +521,22 @@ class YamlManager:
                         
                         groups_updated.append(str(group.get("name")))
 
-        # 4. 确保母本开启真实延迟测试 (Unified Delay) 与 TCP 并发连接
+        # 4. 清理指向不存在策略组/节点的悬空 dialer-proxy，防止 OpenClash / Mihomo 启动报错
+        cls.sanitize_dangling_dialer_proxies(
+            data.get("proxies") or [],
+            data.get("proxy-groups") or []
+        )
+
+        # 5. 确保母本开启真实延迟测试 (Unified Delay) 与 TCP 并发连接
         if "unified-delay" not in data:
             data["unified-delay"] = True
         if "tcp-concurrent" not in data:
             data["tcp-concurrent"] = True
 
-        # 4. 执行自动备份
+        # 6. 执行自动备份
         backup_file = cls.create_backup(profile_name)
 
-        # 5. 无损写回文件
+        # 7. 无损写回文件
         with open(path, "w", encoding="utf-8") as f:
             yaml.dump(data, f)
 
@@ -544,6 +550,34 @@ class YamlManager:
             "total_imported": len(imported_node_names),
             "groups_updated": groups_updated
         }
+
+    @staticmethod
+    def sanitize_dangling_dialer_proxies(
+        proxies: List[Dict[str, Any]],
+        proxy_groups: List[Dict[str, Any]]
+    ) -> int:
+        """
+        清理悬空的 dialer-proxy 引用：
+        若某节点配置了 dialer-proxy（如外部订阅自带的 '🚀 节点选择'），但该名称在当前母本的
+        proxies 与 proxy-groups 中均不存在，则自动移除该字段，避免 Clash / Mihomo / OpenClash 启动报错。
+        若目标存在（用户自行配置的合法链式代理），则完整保留。
+        """
+        valid_targets = {"DIRECT", "REJECT"}
+        for p in proxies:
+            if isinstance(p, dict) and p.get("name"):
+                valid_targets.add(str(p["name"]).strip())
+        for g in proxy_groups:
+            if isinstance(g, dict) and g.get("name"):
+                valid_targets.add(str(g["name"]).strip())
+
+        cleaned_count = 0
+        for p in proxies:
+            if isinstance(p, dict) and "dialer-proxy" in p:
+                dp = str(p.get("dialer-proxy") or "").strip()
+                if not dp or dp not in valid_targets:
+                    p.pop("dialer-proxy", None)
+                    cleaned_count += 1
+        return cleaned_count
 
     @classmethod
     def get_profile_structure(cls, profile_name: str) -> Dict[str, Any]:
@@ -595,6 +629,8 @@ class YamlManager:
         with open(path, "r", encoding="utf-8") as f:
             data = yaml.load(f) or {}
 
+        cls.sanitize_dangling_dialer_proxies(proxies, proxy_groups)
+
         data["proxies"] = proxies
         data["proxy-groups"] = proxy_groups
         if rules is not None:
@@ -640,6 +676,8 @@ class YamlManager:
                 data = yaml.load(f) or {}
         else:
             data = {}
+
+        cls.sanitize_dangling_dialer_proxies(proxies, proxy_groups)
 
         data["proxies"] = proxies
         data["proxy-groups"] = proxy_groups

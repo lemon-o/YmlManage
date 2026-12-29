@@ -5307,7 +5307,7 @@ const handleTestAllProfileNodesDelay = async () => {
   const tabLabel = activeProxySourceTab.value === 'ALL' ? '全部' : activeProxySourceTab.value
   ElMessage.info(`正在通过 Mihomo 内核测定【${tabLabel}】的 ${targetNodes.length} 个节点的 Unified Delay 真实 RTT 延迟...`)
   try {
-    const res = await api.testNodesDelay({ nodes: targetNodes })
+    const res = await api.testNodesDelay({ nodes: targetNodes, test_url: activeTestUrl.value })
     const delays = res.data.delays || {}
     targetNodes.forEach(p => {
       if (delays[p.name] !== undefined) {
@@ -5326,7 +5326,7 @@ const handleTestSingleProfileNodeDelay = async (node) => {
   if (!node) return
   node.delay = 0
   try {
-    const res = await api.testNodesDelay({ nodes: [node] })
+    const res = await api.testNodesDelay({ nodes: [node], test_url: activeTestUrl.value })
     const delays = res.data.delays || {}
     if (delays[node.name] !== undefined) {
       node.delay = delays[node.name]

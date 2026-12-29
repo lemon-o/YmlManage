@@ -120,6 +120,7 @@ class MihomoSession:
         self.worker_ports: List[int] = []
         self.proxy_keys: List[str] = []
         self.node_mapping: Dict[str, Dict[str, Any]] = {}
+        self.pruned_nodes: List[Dict[str, Any]] = []
         self.last_active: float = time.time()
         self._lock = asyncio.Lock()
 
@@ -143,6 +144,104 @@ class MihomoSession:
         self.worker_ports.clear()
         self.proxy_keys.clear()
         self.node_mapping.clear()
+        self.pruned_nodes.clear()
+
+    def _run_mihomo_config_test(self, config: Dict[str, Any], config_path: str) -> Tuple[bool, str]:
+        """写入配置并用 mihomo -t 快速校验，返回 (是否通过, 日志输出)"""
+        yaml = ruamel.yaml.YAML()
+        with open(config_path, "w", encoding="utf-8") as f:
+            yaml.dump(config, f)
+        try:
+            r = subprocess.run(
+                [str(MIHOMO_PATH), "-t", "-f", config_path, "-d", self.temp_dir],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="ignore",
+                timeout=8
+            )
+            return r.returncode == 0, f"{r.stdout}\n{r.stderr}"
+        except Exception as e:
+            return False, str(e)
+
+    def _validate_and_prune_proxies(
+        self,
+        base_config: Dict[str, Any],
+        test_proxies: List[Dict[str, Any]],
+        config_path: str
+    ) -> List[Dict[str, Any]]:
+        """
+        使用 mihomo -t 校验节点列表；若存在个别当前内核不支持的协议或异常节点，
+        自动剔除问题节点，避免整个 Mihomo 进程启动失败导致全部节点误判超时。
+        """
+        current = list(test_proxies)
+        if not current:
+            return []
+
+        cfg = dict(base_config)
+        cfg["proxies"] = current
+        ok, output = self._run_mihomo_config_test(cfg, config_path)
+        if ok:
+            return current
+
+        # 第一阶段：根据 Mihomo 报错信息精准批量/单条剔除（最多迭代 20 轮）
+        for _ in range(20):
+            if not current:
+                return []
+
+            removed = False
+            # 1) 不支持的协议类型：整类剔除，如 unsupported proxy type: openvpn / masque
+            m_type = re.search(r"unsupported proxy type:\s*([a-zA-Z0-9_-]+)", output, re.IGNORECASE)
+            if m_type:
+                bad_type = m_type.group(1).strip().lower()
+                next_list = [p for p in current if str(p.get("type", "")).strip().lower() != bad_type]
+                if len(next_list) < len(current):
+                    current = next_list
+                    removed = True
+
+            # 2) 报错点名了具体节点 key：如 proxy [P_42_openvpn] ...
+            if not removed:
+                m_key = re.search(r"proxy\s+\[(P_\d+_[^\]]+)\]", output)
+                if m_key:
+                    bad_key = m_key.group(1)
+                    next_list = [p for p in current if p.get("name") != bad_key]
+                    if len(next_list) < len(current):
+                        current = next_list
+                        removed = True
+
+            # 3) 报错点名了节点下标：如 proxy 12: ...
+            if not removed:
+                m_idx = re.search(r"proxy\s+(\d+)\s*:", output)
+                if m_idx:
+                    bad_idx = int(m_idx.group(1))
+                    if 0 <= bad_idx < len(current):
+                        current.pop(bad_idx)
+                        removed = True
+
+            if not removed:
+                break
+
+            cfg = dict(base_config)
+            cfg["proxies"] = current
+            ok, output = self._run_mihomo_config_test(cfg, config_path)
+            if ok:
+                return current
+
+        # 第二阶段：若报错无法直接定位，采用二分法快速隔离并剔除坏节点
+        def filter_valid_batch(batch: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+            if not batch:
+                return []
+            c = dict(base_config)
+            c["proxies"] = batch
+            batch_ok, _ = self._run_mihomo_config_test(c, config_path)
+            if batch_ok:
+                return batch
+            if len(batch) == 1:
+                return []
+            mid = len(batch) // 2
+            return filter_valid_batch(batch[:mid]) + filter_valid_batch(batch[mid:])
+
+        return filter_valid_batch(current)
 
     async def start(self, nodes: List[Dict[str, Any]], geo_workers: int = 0) -> bool:
         async with self._lock:
@@ -157,14 +256,31 @@ class MihomoSession:
             test_proxies = []
             self.node_mapping = {}
             self.proxy_keys = []
+            self.pruned_nodes = []
+
+            # 测速临时配置中需要剥离的外部引用/非内核字段（不修改原始节点字典）
+            strip_test_keys = (
+                "dialer-proxy",
+                "interface-name",
+                "delay",
+                "proxy_key",
+                "real_country_code",
+                "real_ip",
+                "is_filtered",
+                "filter_reason",
+                "sub_source",
+                "_probe_id",
+            )
 
             for idx, n in enumerate(nodes):
                 if is_ad_or_fake_node(n):
                     continue
                 c = dict(n)
+                for sk in strip_test_keys:
+                    c.pop(sk, None)
                 node_key = f"P_{idx}_{c.get('type', 'node')}"
                 c["name"] = node_key
-                if not c.get("sni"):
+                if not c.get("sni") and c.get("server"):
                     c["sni"] = c.get("server")
                 c["skip-cert-verify"] = True
                 test_proxies.append(c)
@@ -178,7 +294,7 @@ class MihomoSession:
             target_domains = [p.get("server") for p in test_proxies if p.get("server")]
             hosts_map = await resolve_domains_via_doh(target_domains)
 
-            config = {
+            base_config = {
                 "mixed-port": self.mixed_port,
                 "external-controller": f"127.0.0.1:{self.ext_port}",
                 "mode": "global",
@@ -194,9 +310,34 @@ class MihomoSession:
                         "https://223.5.5.5/dns-query",
                         "https://doh.pub/dns-query"
                     ]
-                },
-                "proxies": test_proxies
+                }
             }
+
+            config_path = os.path.join(self.temp_dir, "config.yaml")
+
+            # 预检并自动剔除当前内核无法解析的单个坏节点/不支持协议，避免拖垮整批测速
+            valid_proxies = await asyncio.to_thread(
+                self._validate_and_prune_proxies,
+                base_config,
+                test_proxies,
+                config_path
+            )
+            valid_keys = {p["name"] for p in valid_proxies}
+            for k in self.proxy_keys:
+                if k not in valid_keys:
+                    orig = self.node_mapping.pop(k, None)
+                    if orig is not None:
+                        orig["delay"] = -1
+                        orig["proxy_key"] = k
+                        self.pruned_nodes.append(orig)
+            self.proxy_keys = [p["name"] for p in valid_proxies]
+
+            if not valid_proxies:
+                self.stop()
+                return False
+
+            config = dict(base_config)
+            config["proxies"] = valid_proxies
 
             # 仅在需要探测真实落地国家时，才启用并发 HTTP Listener 工作池，普通延迟测速零开销
             if geo_workers > 0:
@@ -224,7 +365,6 @@ class MihomoSession:
                 config["listeners"] = worker_listeners
                 config["rules"] = ["MATCH,DIRECT"]
 
-            config_path = os.path.join(self.temp_dir, "config.yaml")
             yaml = ruamel.yaml.YAML()
             with open(config_path, "w", encoding="utf-8") as f:
                 yaml.dump(config, f)
@@ -327,6 +467,8 @@ class MihomoSession:
             results = await asyncio.gather(*tasks)
 
         alive = [r for r in results if r is not None]
+        if not filter_dead and self.pruned_nodes:
+            alive.extend(self.pruned_nodes)
         # 存活节点按延迟升序排列，超时节点(-1)排在最后
         alive.sort(key=lambda x: (1 if x.get("delay", -1) <= 0 else 0, x.get("delay", 99999)))
         return alive

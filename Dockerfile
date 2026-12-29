@@ -31,7 +31,7 @@ RUN apt-get update && \
     apt-get install -y --no-install-recommends curl gzip ca-certificates && \
     mkdir -p /app/backend/bin && \
     ARCH="${TARGETARCH:-amd64}" && \
-    ( curl -fsSL "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.16/mihomo-linux-${ARCH}-v1.19.16.gz" -o /tmp/mihomo.gz && \
+    ( curl -fsSL "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.33/mihomo-linux-${ARCH}-v1.19.33.gz" -o /tmp/mihomo.gz && \
       gzip -d /tmp/mihomo.gz && \
       mv /tmp/mihomo /app/backend/bin/mihomo && \
       chmod +x /app/backend/bin/mihomo || echo "Notice: Mihomo binary download skipped" ) && \
