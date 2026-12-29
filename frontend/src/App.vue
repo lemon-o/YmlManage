@@ -349,6 +349,27 @@
           <div class="panel-head-title-flex">
             <span>{{ activeNodePoolFilter === 'all' ? '原始节点' : '有效节点' }}</span>
             <span class="panel-num-pill">{{ filteredNodes.length }}</span>
+            <!-- 仅当订阅中同时包含前置与链式落地节点时，展示角色分流切换 -->
+            <div v-if="hasLandingNodes" class="xui-mini-btn-group role-filter-group">
+              <button
+                class="m-btn"
+                :class="{ 'm-btn-active': activeNodeRoleFilter === 'all' }"
+                @click="activeNodeRoleFilter = 'all'"
+                title="显示全部节点"
+              >全部 {{ rawPoolNodes.length }}</button>
+              <button
+                class="m-btn"
+                :class="{ 'm-btn-active': activeNodeRoleFilter === 'front' }"
+                @click="activeNodeRoleFilter = 'front'"
+                title="不带 dialer-proxy 的直连/前置中转节点"
+              >前置节点 {{ frontNodesCount }}</button>
+              <button
+                class="m-btn"
+                :class="{ 'm-btn-active': activeNodeRoleFilter === 'landing' }"
+                @click="activeNodeRoleFilter = 'landing'"
+                title="带 dialer-proxy 的链式住宅落地节点"
+              >落地节点 {{ landingNodesCount }}</button>
+            </div>
           </div>
 
           <div class="panel-head-actions">
@@ -485,6 +506,13 @@
                 </div>
 
                 <div class="card-top-right">
+                  <span
+                    v-if="isLandingNode(node)"
+                    class="tag-landing-node"
+                    :title="`链式落地节点 (dialer-proxy: ${node.raw?.['dialer-proxy'] || node['dialer-proxy']})`"
+                  >
+                    落地
+                  </span>
                   <span v-if="node.is_existing" class="tag-in-master">
                     已导入
                   </span>
@@ -556,7 +584,24 @@
       <div class="drawer-layout-body">
         <div class="drawer-target-card">
           <span class="target-title">目标母本：<strong>{{ currentProfile }}</strong></span>
-          <span class="target-num">准备导入 {{ selectedNodeIds.length }} 个节点</span>
+          <span class="target-num">
+            准备导入 {{ selectedNodeIds.length }} 个节点
+            <template v-if="selectedRoleSummary.landing > 0 && selectedRoleSummary.front > 0">
+              （前置 {{ selectedRoleSummary.front }} · 落地 {{ selectedRoleSummary.landing }}）
+            </template>
+            <template v-else-if="selectedRoleSummary.landing > 0">
+              （均为链式落地节点）
+            </template>
+          </span>
+        </div>
+
+        <div v-if="selectedRoleSummary.landing > 0" class="drawer-landing-tip">
+          <template v-if="selectedRoleSummary.front > 0">
+            提示：当前同时勾选了 <strong>{{ selectedRoleSummary.front }} 个前置节点</strong> 与 <strong>{{ selectedRoleSummary.landing }} 个落地节点</strong>。建议先在列表顶部切换「前置节点 / 落地节点」分别导入到不同策略组（如前置进 <code>♻️ 自动选择</code>，落地进 <code>🏠 住宅落地</code>）。
+          </template>
+          <template v-else>
+            链式落地节点导入时会自动将 <code>dialer-proxy</code> 映射到母本的 <code>♻️ 自动选择</code>（url-test 中转组），建议勾选导入到 <code>🏠 住宅落地</code> 或具体应用分流组，勿勾选 <code>♻️ 自动选择</code>。
+          </template>
         </div>
 
         <div class="drawer-form-section">
@@ -4429,6 +4474,7 @@ const handleFetchNodes = async () => {
       loadSavedGroupSelection()
       hasFetched.value = true
       activeNodePoolFilter.value = 'available'
+      activeNodeRoleFilter.value = 'all'
       activeCountryFilter.value = 'ALL'
       selectedNodeIds.value = []
 
@@ -4476,18 +4522,58 @@ const sortNodesList = (list, mode) => {
 
 // 左侧卡片筛选模式：'available' 默认显示所有可用节点 | 'all' 显示所有原始节点(包含已过滤/失效节点)
 const activeNodePoolFilter = ref('available')
+// 节点角色筛选：'all' 全部 | 'front' 前置/直连节点 | 'landing' 链式落地节点 (带 dialer-proxy)
+const activeNodeRoleFilter = ref('all')
 // 国家/地区筛选页签：'ALL' 全部 | 国家代码 (如 'TW', 'SG', 'JP', 'US', 'UN') | 'MISMATCH' 名实不符
 const activeCountryFilter = ref('ALL')
+
+const isLandingNode = (node) => {
+  const raw = node?.raw || node
+  return Boolean(raw && raw['dialer-proxy'] && String(raw['dialer-proxy']).trim())
+}
 
 const aliveNodesCount = computed(() => {
   return fetchedNodes.value.filter(n => !n.is_filtered && n.delay > 0).length
 })
 
-const basePoolNodes = computed(() => {
+const rawPoolNodes = computed(() => {
   if (activeNodePoolFilter.value === 'available') {
     return fetchedNodes.value.filter(n => !n.is_filtered && n.delay > 0)
   }
   return fetchedNodes.value
+})
+
+const landingNodesCount = computed(() => rawPoolNodes.value.filter(isLandingNode).length)
+const frontNodesCount = computed(() => rawPoolNodes.value.length - landingNodesCount.value)
+const hasLandingNodes = computed(() => landingNodesCount.value > 0)
+
+watch(hasLandingNodes, (has) => {
+  if (!has && activeNodeRoleFilter.value !== 'all') {
+    activeNodeRoleFilter.value = 'all'
+  }
+})
+
+const basePoolNodes = computed(() => {
+  if (activeNodeRoleFilter.value === 'landing') {
+    return rawPoolNodes.value.filter(isLandingNode)
+  }
+  if (activeNodeRoleFilter.value === 'front') {
+    return rawPoolNodes.value.filter(n => !isLandingNode(n))
+  }
+  return rawPoolNodes.value
+})
+
+const selectedRoleSummary = computed(() => {
+  const idSet = new Set(selectedNodeIds.value)
+  let front = 0
+  let landing = 0
+  for (const n of fetchedNodes.value) {
+    if (idSet.has(n.id)) {
+      if (isLandingNode(n)) landing += 1
+      else front += 1
+    }
+  }
+  return { front, landing }
 })
 
 const availableCountryTabs = computed(() => {
@@ -6125,6 +6211,38 @@ const handleDeleteSource = async (id) => {
   color: #d29922;
   border: 1px solid rgba(210, 153, 34, 0.3);
   flex-shrink: 0;
+}
+
+.tag-landing-node {
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 3px;
+  background: rgba(163, 113, 247, 0.16);
+  color: #c4b5fd;
+  border: 1px solid rgba(163, 113, 247, 0.38);
+  flex-shrink: 0;
+}
+
+.role-filter-group {
+  margin-left: 8px;
+}
+
+.drawer-landing-tip {
+  font-size: 12px;
+  line-height: 1.55;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: rgba(163, 113, 247, 0.1);
+  border: 1px solid rgba(163, 113, 247, 0.32);
+  color: #d8b4fe;
+}
+
+.drawer-landing-tip code {
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: rgba(13, 17, 23, 0.55);
+  color: #e9d5ff;
+  font-size: 11px;
 }
 
 .node-card-bottom-line {

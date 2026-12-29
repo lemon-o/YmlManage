@@ -557,27 +557,63 @@ class YamlManager:
         proxy_groups: List[Dict[str, Any]]
     ) -> int:
         """
-        清理悬空的 dialer-proxy 引用：
-        若某节点配置了 dialer-proxy（如外部订阅自带的 '🚀 节点选择'），但该名称在当前母本的
-        proxies 与 proxy-groups 中均不存在，则自动移除该字段，避免 Clash / Mihomo / OpenClash 启动报错。
-        若目标存在（用户自行配置的合法链式代理），则完整保留。
+        处理悬空的 dialer-proxy 引用（常见于链式住宅落地节点，如外部订阅自带 '🚀 节点选择'）：
+        1. 若目标在当前母本的 proxies / proxy-groups 中精确存在，则完整保留；
+        2. 若精确名不存在，优先重映射到母本的自动测速/中转组（如 '♻️ 自动选择' 或首个 url-test 策略组），
+           这样 '🔰 节点选择' 也能安全加入 '🏠 住宅落地' 而不会形成自循环；
+        3. 若母本无 url-test / 自动选择组，再尝试去掉前缀 Emoji/符号按名称匹配（如 '🚀 节点选择' -> '🔰 节点选择'）；
+        4. 若母本中完全找不到对应目标，则移除该字段，避免 Clash / Mihomo / OpenClash 启动报错。
         """
+        def normalize_group_label(name: str) -> str:
+            # 去掉 Emoji、标点符号与空白，仅保留中英文和数字用于模糊匹配
+            return re.sub(r"[^\w\u4e00-\u9fff]+", "", str(name or "")).strip().lower()
+
         valid_targets = {"DIRECT", "REJECT"}
         for p in proxies:
             if isinstance(p, dict) and p.get("name"):
                 valid_targets.add(str(p["name"]).strip())
+
+        group_norm_map: Dict[str, str] = {}
+        preferred_auto_group: Optional[str] = None
+        first_url_test_group: Optional[str] = None
+
         for g in proxy_groups:
             if isinstance(g, dict) and g.get("name"):
-                valid_targets.add(str(g["name"]).strip())
+                g_name = str(g["name"]).strip()
+                g_type = str(g.get("type") or "").strip().lower()
+                valid_targets.add(g_name)
+                norm = normalize_group_label(g_name)
+                if norm and norm not in group_norm_map:
+                    group_norm_map[norm] = g_name
+                if not preferred_auto_group and norm in ("自动选择", "自动测速", "auto", "urltest"):
+                    preferred_auto_group = g_name
+                if not first_url_test_group and g_type in ("url-test", "fallback"):
+                    first_url_test_group = g_name
 
-        cleaned_count = 0
+        default_relay_group = preferred_auto_group or first_url_test_group
+
+        fixed_count = 0
         for p in proxies:
             if isinstance(p, dict) and "dialer-proxy" in p:
                 dp = str(p.get("dialer-proxy") or "").strip()
-                if not dp or dp not in valid_targets:
+                if not dp:
                     p.pop("dialer-proxy", None)
-                    cleaned_count += 1
-        return cleaned_count
+                    fixed_count += 1
+                    continue
+                if dp in valid_targets:
+                    continue
+
+                p_name = str(p.get("name") or "").strip()
+                norm_dp = normalize_group_label(dp)
+                # 优先映射到母本的自动选择/url-test 中转组（避免与 🔰 节点选择 形成自循环）
+                mapped_group = default_relay_group or group_norm_map.get(norm_dp)
+                if mapped_group and mapped_group != p_name:
+                    p["dialer-proxy"] = mapped_group
+                    fixed_count += 1
+                else:
+                    p.pop("dialer-proxy", None)
+                    fixed_count += 1
+        return fixed_count
 
     @classmethod
     def get_profile_structure(cls, profile_name: str) -> Dict[str, Any]:

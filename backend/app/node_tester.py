@@ -26,6 +26,52 @@ AD_KEYWORDS_REGEX = re.compile(
 # 常见虚假/占位 IP
 FAKE_IPS = {"1.1.1.1", "2.2.2.2", "127.0.0.1", "0.0.0.0", "8.8.8.8", "8.8.4.4"}
 
+# Cloudflare 边缘机房 IATA 代码 (colo) -> ISO 两位国家代码映射
+# 用于识别 Cloudflare WARP / MASQUE 节点的真实接入机房国家（避免 WARP RFC 8805 地理回源把 loc 伪装为 CN）
+CF_COLO_COUNTRY_MAP: Dict[str, str] = {
+    # 亚太
+    "HKG": "HK", "MFM": "MO",
+    "TPE": "TW", "KHH": "TW",
+    "NRT": "JP", "KIX": "JP", "FUK": "JP", "OKA": "JP", "HND": "JP",
+    "ICN": "KR", "GMP": "KR", "PUS": "KR",
+    "SIN": "SG", "KUL": "MY", "JHB": "MY", "PEN": "MY",
+    "BKK": "TH", "CNX": "TH", "URT": "TH",
+    "SGN": "VN", "HAN": "VN", "DAD": "VN",
+    "MNL": "PH", "CEB": "PH", "CGY": "PH",
+    "CGK": "ID", "DPS": "ID", "JOG": "ID",
+    "BOM": "IN", "DEL": "IN", "MAA": "IN", "BLR": "IN", "HYD": "IN", "CCU": "IN", "AMD": "IN", "PNQ": "IN", "COK": "IN",
+    "SYD": "AU", "MEL": "AU", "BNE": "AU", "PER": "AU", "ADL": "AU", "CBR": "AU", "HBA": "AU",
+    "AKL": "NZ", "CHC": "NZ",
+    "KHI": "PK", "LHE": "PK", "ISB": "PK", "DAC": "BD", "CMB": "LK", "KTM": "NP",
+    "PNH": "KH", "VTE": "LA", "ULN": "MN", "GUM": "GU",
+    # 北美
+    "LAX": "US", "SJC": "US", "SFO": "US", "SEA": "US", "PDX": "US", "SAN": "US", "LAS": "US", "PHX": "US", "SLC": "US", "DEN": "US",
+    "DFW": "US", "IAH": "US", "AUS": "US", "SAT": "US", "ORD": "US", "MSP": "US", "MCI": "US", "STL": "US", "DTW": "US", "IND": "US", "CMH": "US", "CLE": "US",
+    "ATL": "US", "MIA": "US", "TPA": "US", "MCO": "US", "TLH": "US", "CLT": "US", "RDU": "US", "BNA": "US", "MEM": "US",
+    "IAD": "US", "EWR": "US", "JFK": "US", "LGA": "US", "PHL": "US", "BOS": "US", "BUF": "US", "PIT": "US", "RIC": "US", "ORF": "US",
+    "HNL": "US", "ANC": "US", "OMA": "US", "OKC": "US", "ABQ": "US", "SMF": "US", "TUS": "US",
+    "YYZ": "CA", "YVR": "CA", "YUL": "CA", "YYC": "CA", "YWG": "CA", "YOW": "CA", "YHZ": "CA", "YXE": "CA",
+    "MEX": "MX", "QRO": "MX", "GDL": "MX", "MTY": "MX",
+    # 欧洲
+    "LHR": "GB", "MAN": "GB", "EDI": "GB", "BHX": "GB",
+    "FRA": "DE", "MUC": "DE", "DUS": "DE", "TXL": "DE", "BER": "DE", "HAM": "DE", "STR": "DE",
+    "AMS": "NL", "RTM": "NL",
+    "CDG": "FR", "MRS": "FR", "LYS": "FR", "BOD": "FR",
+    "DUB": "IE", "BRU": "BE", "LUX": "LU", "ZRH": "CH", "GVA": "CH", "VIE": "AT",
+    "MAD": "ES", "BCN": "ES", "LIS": "PT", "MXP": "IT", "FCO": "IT", "PMO": "IT",
+    "ARN": "SE", "GOT": "SE", "OSL": "NO", "CPH": "DK", "HEL": "FI", "KEF": "IS",
+    "WAW": "PL", "PRG": "CZ", "BUD": "HU", "BTS": "SK", "OTP": "RO", "SOF": "BG", "ATH": "GR", "SKG": "GR",
+    "ZAG": "HR", "BEG": "RS", "LJU": "SI", "TLL": "EE", "RIX": "LV", "VNO": "LT", "KBP": "UA", "KIV": "MD",
+    "IST": "TR", "ADB": "TR", "ESB": "TR",
+    "DME": "RU", "LED": "RU", "KJA": "RU",
+    # 中东 & 非洲
+    "DXB": "AE", "AUH": "AE", "DOH": "QA", "RUH": "SA", "JED": "SA", "DMM": "SA", "KWI": "KW", "BAH": "BH", "MCT": "OM", "TLV": "IL", "AMM": "JO",
+    "JNB": "ZA", "CPT": "ZA", "DUR": "ZA", "CAI": "EG", "CMN": "MA", "LOS": "NG", "NBO": "KE",
+    # 南美
+    "GRU": "BR", "GIG": "BR", "FOR": "BR", "BSB": "BR", "POA": "BR", "CWB": "BR", "REC": "BR", "CNF": "BR",
+    "EZE": "AR", "COR": "AR", "SCL": "CL", "BOG": "CO", "MDE": "CO", "LIM": "PE", "UIO": "EC", "PTY": "PA", "SJO": "CR", "MVD": "UY",
+}
+
 
 def is_ad_or_fake_node(node: Dict[str, Any]) -> bool:
     """快速识别广告、非节点或占位虚假节点"""
@@ -504,6 +550,10 @@ class MihomoSession:
         def is_likely_cf_node(node: Optional[Dict[str, Any]]) -> bool:
             if not isinstance(node, dict):
                 return False
+            ptype = str(node.get("type") or "").strip().lower()
+            # Cloudflare WARP / MASQUE 属于完整 L3 隧道，可直接访问 cp.cloudflare.com/cdn-cgi/trace 获取真实接入机房 (colo)
+            if ptype in ("masque", "wireguard"):
+                return False
             net = str(node.get("network") or "").strip().lower()
             name = str(node.get("name") or "").strip().lower()
             src = str(node.get("sub_source") or "").strip().lower()
@@ -549,11 +599,11 @@ class MihomoSession:
                     except Exception:
                         pass
 
-        async def try_cf_trace(port: int, t: float) -> Tuple[str, str]:
+        async def try_cf_trace(port: int, t: float, is_warp_node: bool = False) -> Tuple[str, str]:
             body = await raw_http_get(port, "cp.cloudflare.com", "/cdn-cgi/trace", b"\nloc=", t)
             if not body:
                 return "", ""
-            loc_code, exit_ip = "", ""
+            loc_code, exit_ip, colo_code, warp_state = "", "", "", ""
             for line in body.splitlines():
                 if line.startswith("loc="):
                     val = line[4:].strip().upper()
@@ -561,6 +611,22 @@ class MihomoSession:
                         loc_code = val
                 elif line.startswith("ip="):
                     exit_ip = line[3:].strip()
+                elif line.startswith("colo="):
+                    colo_code = line[5:].strip().upper()
+                elif line.startswith("warp="):
+                    warp_state = line[5:].strip().lower()
+
+            # 对 Cloudflare WARP / MASQUE 节点，loc= 会被 CF 按用户归属地伪装为 CN，
+            # 优先使用实际接入边缘机房代码 (colo) 映射出真实落地国家
+            is_warp = (
+                is_warp_node
+                or warp_state in ("on", "plus")
+                or exit_ip.startswith("104.28.")
+                or exit_ip.lower().startswith("2a09:bac")
+            )
+            if is_warp and colo_code and colo_code in CF_COLO_COUNTRY_MAP:
+                loc_code = CF_COLO_COUNTRY_MAP[colo_code]
+
             return loc_code, exit_ip
 
         async def try_ip_api(port: int, t: float) -> Tuple[str, str]:
@@ -644,8 +710,9 @@ class MihomoSession:
                             if not loc_code and not exit_ip:
                                 loc_code, exit_ip = await try_ipinfo(w_port, t_fb)
                         else:
-                            # 普通节点优先走零限流的 Cloudflare Trace，失败自动回退非 CF 源
-                            loc_code, exit_ip = await try_cf_trace(w_port, t_main)
+                            # 普通节点及 WARP/MASQUE 优先走零限流的 Cloudflare Trace，失败自动回退非 CF 源
+                            is_warp_node = isinstance(orig_node, dict) and str(orig_node.get("type") or "").strip().lower() in ("masque", "wireguard")
+                            loc_code, exit_ip = await try_cf_trace(w_port, t_main, is_warp_node=is_warp_node)
                             if not loc_code:
                                 loc_code, ip2 = await try_ip_api(w_port, t_fb)
                                 if ip2:
